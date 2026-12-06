@@ -2,13 +2,15 @@
   // What the launcher says for a moment, at the window's corner. Information goes after a few
   // seconds and waits while the pointer or the focus is on it; an error stays until it is
   // dismissed, and is read out at once (an assertive region), not after what is being read.
-  import { api, onAndroid } from "$lib/api";
-  import { app, dismissToast, holdToasts, guard, type BakeNotice } from "$lib/app.svelte";
-  import { hidePaths } from "$lib/paths";
-  import { reduced } from "$lib/motion";
   import { flip } from "svelte/animate";
   import { cubicOut } from "svelte/easing";
   import { fade, fly } from "svelte/transition";
+
+  import { api, onAndroid } from "$lib/api";
+  import { app, type BakeNotice, dismissToast, guard, holdToasts } from "$lib/app.svelte";
+  import { reduced } from "$lib/motion";
+  import { hidePaths } from "$lib/paths";
+
   import Icon from "./Icon.svelte";
 
   // Android: in from below, out by fading, and the others slide into the place one leaves. A
@@ -30,8 +32,10 @@
   // round) does not let a message go before it is read.
   let pointerOver = false;
   let focusWithin = false;
+  let held = $state(false);
   const hold = () => {
-    holdToasts(pointerOver || focusWithin);
+    held = pointerOver || focusWithin;
+    holdToasts(held);
   };
 </script>
 
@@ -39,6 +43,7 @@
      way (pad.ts), not as it passes the corner the toasts float over. -->
 <div
   class="toasts"
+  class:held
   role="presentation"
   data-pad-aside
   onpointerenter={() => {
@@ -60,7 +65,14 @@
 >
   <div class="list" role="alert">
     {#each errors as t (t.id)}
-      <div class="toast error" class:rise={!onAndroid} in:fly={into} out:fade={away} animate:flip={move}>
+      <div
+        class="toast error"
+        class:rise={!onAndroid}
+        in:fly={into}
+        out:fade={away}
+        animate:flip={move}
+      >
+        <i class="timer" style:--ms="{t.ms}ms" aria-hidden="true"></i>
         <Icon name="warn" size={16} />
         <div class="grow message">
           <strong>{t.text}</strong>
@@ -88,15 +100,15 @@
                 }}>View details</button
               >
             </div>
-            <small>{t.bake.failure.level ? `${t.bake.failure.level} - ` : ""}{t.bake.failure.code}</small>
-          {:else if t.details}
-            <details class="error-details">
-              <summary>Error details</summary>
-              <pre>{t.details}</pre>
-            </details>
+            <small
+              >{t.bake.failure.level ? `${t.bake.failure.level} - ` : ""}{t.bake.failure
+                .code}</small
+            >
+          {:else if t.reason}
+            <p class="reason">{t.reason}</p>
             <div class="actions">
               <button
-                class="ghost small"
+                class="small"
                 onclick={() => {
                   app.page = "tasks";
                 }}>View details</button
@@ -117,6 +129,7 @@
   <div class="list" role="status" aria-live="polite">
     {#each infos as t (t.id)}
       <div class="toast" class:rise={!onAndroid} in:fly={into} out:fade={away} animate:flip={move}>
+        <i class="timer" style:--ms="{t.ms}ms" aria-hidden="true"></i>
         <Icon name="info" size={16} />
         <span class="grow">{t.text}</span>
         <button
@@ -141,7 +154,8 @@
     gap: 8px;
     /* Over the full-screen launch and running screens (LaunchScreen, GameRunning). */
     z-index: 70;
-    max-width: 420px;
+    /* Wide enough for a one-line message ("Updated 2 mods. See what changed on the Mods tab."). */
+    max-width: min(520px, calc(100vw - 40px));
   }
 
   /* Not display: contents, which takes a live region out of what a screen reader hears. */
@@ -153,15 +167,53 @@
   }
 
   .toast {
+    /* Wide enough for a title, a line of reason and a button without crowding. */
+    min-width: min(380px, calc(100vw - 40px));
+    box-sizing: border-box;
+    position: relative;
+    overflow: hidden;
     display: flex;
     gap: 10px;
     align-items: flex-start;
-    background: var(--panel-hi);
-    border: 1px solid var(--line-strong);
+    background: var(--card-hi);
+    /* One step lighter than a panel's buttons: the toast is itself a step lighter than a panel, so
+       its buttons keep the same contrast as Export or Import on a card. */
+    --control: var(--control-card-hi);
+    --control-hi: color-mix(in srgb, var(--control-card-hi) 92%, white);
     border-radius: var(--radius-sm);
     padding: 10px 8px 10px 14px;
     font-size: 0.875rem;
     box-shadow: var(--shadow-sm);
+  }
+
+  /* The time left: a thin line along the top that runs down; it waits with the toast while the
+     pointer or the focus is on the toasts. */
+  .timer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: var(--amber);
+    opacity: 0.8;
+    transform-origin: left;
+    animation: run var(--ms) linear forwards;
+  }
+
+  .toasts.held .timer {
+    animation-play-state: paused;
+  }
+
+  @keyframes run {
+    to {
+      transform: scaleX(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .timer {
+      animation: none;
+    }
   }
 
   .message {
@@ -209,18 +261,34 @@
     color: var(--amber);
   }
 
-  .toast.error {
-    border-color: color-mix(in srgb, var(--err) 60%, transparent);
-  }
-
+  /* A failure is the same card as the rest; only its icon is red, so it reads as a notice, not an
+     alarm. */
   .toast.error > :global(svg) {
     color: var(--err);
   }
 
+  .message .reason {
+    margin: 2px 0 0;
+    color: var(--soft);
+  }
+
+  /* Dismiss: a 40 px target that reaches over the toast's padding, so a one-line toast stays one
+     line tall and its text sits in the middle, level with the icon and the cross. */
   .toast button {
     flex: none;
-    margin: -4px 0;
+    min-height: 32px;
+    min-width: 32px;
+    justify-content: center;
+    margin: -6px 0;
     padding: 4px 6px;
+  }
+
+  .list[role="status"] .toast {
+    align-items: center;
+  }
+
+  .list[role="status"] .toast > :global(svg) {
+    margin-top: 0;
   }
 
   /* Android: centred over the bottom of the page, as its snackbars are. */
@@ -235,6 +303,7 @@
 
   :global(html[data-platform="android"]) .toast {
     align-items: center;
+    width: min(100%, 520px);
     max-width: 560px;
     border-radius: 12px;
     pointer-events: auto;
@@ -244,11 +313,25 @@
     margin-top: 0;
   }
 
+  /* A failure has several lines: its icon and cross stay at the top, level with the title. */
+  :global(html[data-platform="android"]) .list[role="alert"] .toast {
+    align-items: flex-start;
+  }
+
+  :global(html[data-platform="android"]) .list[role="alert"] .toast > :global(svg) {
+    margin-top: 10px;
+  }
+
   /* Its Dismiss keeps a finger's size (app.css gives small buttons 44 px) without making the toast
      a line taller than its text: the button reaches over the toast's padding. */
   :global(html[data-platform="android"]) .toast button {
     min-height: 40px;
     min-width: 40px;
     margin: -10px -4px -10px 0;
+  }
+
+  /* An action button is a plain button in the text column, not the cross that reaches over padding. */
+  :global(html[data-platform="android"]) .toast .actions button {
+    margin: 0;
   }
 </style>

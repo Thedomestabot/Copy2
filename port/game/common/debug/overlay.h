@@ -19,12 +19,15 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <imgui.h>
+#include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -36,6 +39,7 @@
 
 #include "debug/object_viewer.h"
 #include "debug_overlay.h"
+#include "frontend/shortcuts.h"
 #include "openrac/guest.h"
 #include "platform/bindings.h"
 
@@ -60,6 +64,18 @@ constexpr std::array<const char*, kSectionCount> kSectionNames =
 
 // Developer menu and renderer-panel controls share the same opt-in camera settings.
 void camera_tools_controls();
+// Puts the freecam in front of the hero, looking at him (Developer > Freecam > Face the hero).
+// False with no hero now.
+bool face_the_hero();
+// Toggles freecam while preserving its controls and ending any review on disable.
+void set_freecam_enabled(bool enabled);
+// Turns the freecam off and puts its fly settings back as they came (Exit Freecam).
+void exit_freecam();
+void meat_proxy_review_window(const Shown& shown);
+
+inline renderer::Vec3 camera_forward(const renderer::Camera& camera) {
+    return {-camera.view[2], -camera.view[6], -camera.view[10]};
+}
 
 // The pad's buttons by bit (active low in the report).
 constexpr std::array<const char*, 16> kButtonNames =
@@ -102,13 +118,14 @@ enum class ScriptedAction {
     KeyDown,
     KeyUp
 };
+
 struct ScriptedInput {
     std::uint64_t frame = 0;  // the window frame it happens at
     int held = 0;             // and that many held pictures later, while paused there
     ScriptedAction action = ScriptedAction::Stroke;
     std::uint8_t button = SDL_BUTTON_LEFT;
-    SDL_Keycode key = 0;      // 0: a pointer or wheel action
-    float x = 0.0f;           // a click's place in the window, in ImGui's coordinates
+    SDL_Keycode key = 0;  // 0: a pointer or wheel action
+    float x = 0.0f;       // a click's place in the window, in ImGui's coordinates
     float y = 0.0f;
     bool done = false;  // put in the event queue already
 };
@@ -125,6 +142,7 @@ struct Card {
 struct Scroll {
     bool dragged = false;
     float velocity = 0.0f;
+    bool stopped = false;  // the finger now down stopped the rows gliding: it presses nothing
 };
 
 // How the desktop's menu window moves (debug/menu_window.cpp): its rows' scroll easing to where
@@ -139,6 +157,7 @@ struct MenuMotion {
     int page_tab = -1;           // the tab the page is of
     float help = 1.0f;           // the help's text, 0 just changed, 1 shown
     int help_of = -2;            // the entry it is of (s.menu_hover)
+    std::string help_title;      // the panel row it is of (s.menu_hover_title)
     bool pad = false;            // the last input was a controller's: its buttons are named
     float quit_hold = 0.0f;      // seconds the controller's quit button has been held
     int last_tab = 0;            // the last of the bar's tabs open (not a button's page)
@@ -173,7 +192,9 @@ struct ControlsMenu {
 // tick gave it, and what its panels, windows, menus and drawer were set to. One exists (s).
 struct State {
     CameraDebugSettings
-        camera_tools;           // Window-thread developer settings, never shared with worker.
+        camera_tools;  // Window-thread developer settings, never shared with worker.
+    std::optional<CameraDebugPlacement> review_placement;
+    std::uint64_t review_placement_serial = 0;
     bool camera_reset = false;  // Pending reseed from the game camera.
     unsigned camera_alt = 0;    // Left/right Alt bits; releasing one must not release the other.
     bool camera_right_mouse = false;  // Right-click is an alternative mouse-look hold.
@@ -181,19 +202,23 @@ struct State {
           camera_look_y = 0;        // Mouse deltas consumed once per displayed snapshot.
     std::uint64_t camera_time = 0;  // SDL nanoseconds of the last input snapshot.
     bool camera_pad_chord = false;  // L3+R3 held on a gamepad: toggles freecam once per press.
+    bool camera_was_on = false;     // The freecam was on at the last input snapshot.
+    // SDL nanoseconds when the freecam last turned off.
+    std::uint64_t camera_off_time = 0;
+    // The view is gliding back to the game's camera.
+    std::atomic<bool> camera_gliding{false};
     std::vector<ScriptedInput> script;
     std::optional<ImVec2> script_pointer;  // App-local pointer held by explicit input scripts.
     SDL_Keymod script_modifiers = SDL_KMOD_NONE;
     std::filesystem::path script_file;
     std::filesystem::file_time_type script_file_time{};
-    std::uint64_t script_poll_at = 0;   // OPENRAC_KEYS, in order
-    SDL_Window* window = nullptr;       // as last drawn into
-    int held_pictures = 0;              // pictures of the tick held now
-    bool wanted = false;                // shown from the start
-    bool configured = false;            // the environment was read
-    bool visible = false;               // the panel is shown (F3)
-    bool initialised = false;           // the ImGui context exists
-    bool gl_subset = false;  // drawn with the renderer's GL (imgui_gl.h): the window's is Vulkan's
+    std::uint64_t script_poll_at = 0;  // OPENRAC_KEYS, in order
+    SDL_Window* window = nullptr;      // as last drawn into
+    int held_pictures = 0;             // pictures of the tick held now
+    bool wanted = false;               // shown from the start
+    bool configured = false;           // the environment was read
+    bool visible = false;              // the panel is shown (F3)
+    bool initialised = false;          // the ImGui context exists
     std::array<bool, kSectionCount> open_at_start = {true, false, false, false, false, false};
 
     // The last tick, as the window gave it.
@@ -222,21 +247,23 @@ struct State {
     bool wireframe_set = false;    // GL's polygon mode is lines now, to be put back after the frame
 
     // Mobys.
-    std::uint32_t selected = 0;  // address; 0 none
-    bool follow_hero = false;    // "inspect": the hero is selected, whichever moby he is now
+    std::uint32_t selected = 0;      // address; 0 none
+    bool follow_hero = false;        // "inspect": the hero is selected, whichever moby he is now
     bool material_settings = false;  // Unified authoring window, independent of Enhanced Settings.
-    bool material_preset_edit = false;   // Shared preset editing instead of one object slot.
-    std::string material_preset;         // Stable preset id, revalidated after level changes.
-    std::size_t material_selection = 0;  // Current immutable binding row, revalidated on each draw.
-    std::uint32_t material_model = ~0u;  // Pending click-picker model, or none.
-    int material_slot = -1;              // Pending click-picker material.
+    std::string material_preset;     // Stable preset id, revalidated after level changes.
+    int material_library_preset = -1;
+    std::optional<std::size_t> material_selection;  // Active slot for the preview.
+    std::vector<std::size_t> material_extra_slots;
+    std::weak_ptr<const scene::MaterialAssets> material_selection_assets;
+    bool material_pick_pending = false;  // Resolve the latest picker result in the editor.
     std::string material_error;          // Persistent edit/save diagnostics.
-    bool enhanced_settings = false;  // Independent Enhanced Settings window.
-    ControlsMenu controls;           // the menu's Controls tab
-    bool inspector = false;      // the moby inspector window is open
-    bool labels = false;         // the mobys' classes written in the picture
-    bool near_hero = true;       // the list holds only the mobys within `radius` of the hero
-    float radius = 30.0f;        // in the game's units
+    bool enhanced_settings = false;      // Independent Enhanced Settings window.
+    bool meat_proxy_review = false;
+    ControlsMenu controls;   // the menu's Controls tab
+    bool inspector = false;  // the moby inspector window is open
+    bool labels = false;     // the mobys' classes written in the picture
+    bool near_hero = true;   // the list holds only the mobys within `radius` of the hero
+    float radius = 30.0f;    // in the game's units
     scene::PickResult picker_result;
     double picker_export_at = -1;
     std::string picker_error;
@@ -250,17 +277,18 @@ struct State {
     std::uint32_t used_pages = 0;             // the 4 KB pages holding data, in all the cells
 
     // Screenshots of the window, with the overlay.
-    std::string shot_path;         // write the next frame there
-    std::uint64_t shot_every = 0;  // OPENRAC_OVERLAY_SHOT=N:PREFIX
-    std::string shot_prefix;       // the start of their file names
-    std::uint64_t shot_from = 0;   // OPENRAC_SHOT_FROM: the first tick written
-    int shots = 0;                 // written so far (at most 10,000)
+    std::optional<std::uint64_t> shot_tick;  // write the next frame under this tick's name
+    std::uint64_t shot_every = 0;            // OPENRAC_OVERLAY_SHOT=N:PREFIX
+    std::string shot_prefix;                 // the start of their file names
+    std::uint64_t shot_from = 0;             // OPENRAC_SHOT_FROM: the first tick written
+    int shots = 0;                           // written so far (at most 10,000)
 
-    std::string message;       // what the last action said (a reload, a file written)
-    bool alt_alone = false;    // Alt went down and no other key since: its release toggles the menu
+    std::string message;     // what the last action said (a reload, a file written)
+    bool alt_alone = false;  // Alt went down and no other key since: its release toggles the menu
+    int shortcut_capture = -1;  // the shortcut (shortcuts::Id) the next key pressed becomes, or -1
     bool menu_key_capture = false;     // the next key pressed becomes the menu's (Controls tab)
     bool menu_button_capture = false;  // the next pad button becomes the menu's
-    std::uint64_t focus_ns = 0;  // when the window last gained or lost the focus (SDL's clock)
+    std::uint64_t focus_ns = 0;       // when the window last gained or lost the focus (SDL's clock)
     ObjectViewerState object_viewer;  // Session-only developer object studio.
     bool developer = false;  // the launcher's developer tools (OPENRAC_DEVELOPER): the level select
     std::string dump_path = "openrac_frames.jsonl";  // where the frames' measurements are written
@@ -273,6 +301,7 @@ struct State {
     bool menu_focus_first = false;  // the next row drawn takes the focus (debug/menu_ui.cpp)
     MenuMotion menu_motion;         // the desktop's window's scroll and transitions
     int menu_want_tab = -1;         // a menu::Tab to open the window at (F13: Controls); -1 none
+    std::string menu_want_mod_tab;  // a mod's tab (OPENRAC_MENU), its title in lower case
     bool pad_locked = false;        // ImGui gets no gamepad: a binding's press until let go
     bool drew_last_frame = false;   // the overlay drew the frame before (ImGui's clock ran)
     Scroll menu_scroll;             // the finger's drag over the drawer's rows
@@ -283,12 +312,15 @@ struct State {
     bool quit_asked = false;          // Quit pressed in the drawer: its confirmation is shown
     bool quit_focus = false;          // the confirmation's first row takes the focus once
     int menu_tab = 0;                 // the desktop's open tab, by its place on the bar
+    int controls_sub_tab = -1;        // Controls: 0 Gamepad, 1 Keyboard+mouse, 2 Hotkeys, -1 none
     long long menu_open_at = -1;      // OPENRAC_MENU: the tick to open the menu at; -1 none
     int menu_hover = -1;              // the entry under the pointer or the focus (menu::Id), or -1
-    float menu_row_height = 48.0f;    // a row's height in dp: a thumb's on a touch screen
-    bool drawer_developer = false;    // the drawer's developer tools unfolded
-    bool drawer_fixes = false;        // the drawer's game fixes unfolded
-    bool drawer_controller = false;   // the controller's settings out beside the drawer
+    // A row of an entry's panel with help of its own (a mod setting): its heading, name and line,
+    // shown in place of the entry's. Empty: the entry's.
+    std::string menu_hover_section, menu_hover_title, menu_hover_help;
+    float menu_row_height = 48.0f;         // a row's height in dp: a thumb's on a touch screen
+    bool drawer_fixes = false;             // the drawer's game fixes unfolded
+    bool drawer_controller = false;        // the controller's settings out beside the drawer
     float drawer_controller_at = 0.0f;     // how far out they are: 0 in, 1 out
     bool drawer_controller_focus = false;  // the gamepad's focus goes to them, or back, next frame
     Scroll drawer_controller_scroll;       // the finger's drag over their rows
@@ -309,7 +341,7 @@ struct State {
     Scroll panel_scroll;            // the panel's drag_scroll
     // What eases from one state to the next (tween()), by ImGui's id.
     std::unordered_map<ImGuiID, float> tweens;
-    float ui_scale = 1.0f;          // the screen's density, for rows a thumb can press
+    float ui_scale = 1.0f;  // the screen's density, for rows a thumb can press
     // The drawer's logo in ImGui's font atlas (initialise()): its custom rectangle, -1 before it is
     // made, and where its name starts, in pixels from its left.
     int logo_rect = -1;
@@ -426,7 +458,7 @@ void inspector_window();
 
 // Draws the game section: the level, the hero, the camera, the pad, the calls to functions without
 // C, and the probes' switches. Defined in debug/game.cpp.
-void game_section();
+void game_section(const Shown& shown);
 
 // Returns the folder the shaders are read again from: OPENRAC_SHADER_DIR when it is set, otherwise
 // the port folder the build read them from (common/stats.h), empty when none was built in.
@@ -443,14 +475,9 @@ void shaders_section();
 // Defined in debug_overlay.cpp.
 void set_visible(bool on);
 
-// Returns the file name for a screenshot of the window at `tick`: in the working folder; on
-// Android, whose apps run in "/" (not writable), in the app's own files (HOME, which the launcher
-// sets), the folder made when it is missing. Defined in debug_overlay.cpp.
-std::string shot_name(std::uint64_t tick);
-
 // ---- The touch handling, the drawer, the menus and their controls ----
 
-// Says whether the drawer is offered: always on Android, elsewhere when OPENRAC_DRAWER=1. With it
+// Says whether the drawer is offered: always on Android/iOS, elsewhere when OPENRAC_DRAWER=1. With it
 // the menus are the drawer's and the panel has no keys to name. Defined in debug/touch.cpp.
 bool drawer_possible();
 
@@ -486,9 +513,9 @@ void touch_edit_bar();
 // Defined in debug/menu_bar.cpp.
 bool menu_window_possible();
 
-// Presses and releases `key` through SDL's queue, as the macOS menus do: a menu item does what the
-// port's key for it does. Defined in debug/menu_bar.cpp.
-void press(SDL_Keycode key);
+// Presses and releases shortcut `id` through SDL's queue, as the macOS menus do: a menu item does what
+// the port's key for it does. Defined in debug/menu_bar.cpp.
+void press(shortcuts::Id id);
 
 // The key that opens and closes the menu, as the player reads it ("`", "Alt", "F4"), and its
 // place on the keyboard (SDL_SCANCODE_UNKNOWN for Alt, which counts only pressed by itself).
@@ -518,7 +545,7 @@ void reset_enhanced();
 // Draws the independent Enhanced Settings window with launcher-ordered main choices and advanced
 // tuning, diagnostics and water sections; disabled where the level has no compatible probe data. A
 // change is saved and marked for the window to apply. Defined in debug/controls.cpp.
-void enhanced_settings_window();
+void enhanced_settings_window(const Shown& shown);
 
 // ---- The performance capture (common/perf_capture.h) ----
 
@@ -542,10 +569,6 @@ void step_capture_length(int by);
 std::string slow_cpu_name();
 void step_slow_cpu(int by);
 
-// Opens the folder the recordings are saved in (capture.cpp's capture_dir) in the system's file
-// manager.
-void open_capture_folder();
-
 // Says whether a capture runs or is about to start (or one is due by script), so that the
 // overlay is drawn for its badge; and whether one is counting down to its start.
 bool capture_busy();
@@ -565,13 +588,15 @@ void capture_frame(const Shown& shown);
 // details are separate in debug/picker.cpp.
 void picture_marks(const Shown& shown);
 // Draws unified material authoring controls after the window-thread handoff.
-void material_settings_window();
+void material_settings_window(const Shown& shown);
+void release_material_preview();
 void picker_overlay(const Shown& shown);
 // Reads one native input action; the returned comma begins the next frame/action pair.
 Result<const char*> read_scripted_action(const char*, ScriptedInput&);
 // Delivers due held/drag actions only inside the game, without moving the operating system cursor.
 void refresh_scripted_pointer();
 void run_script(std::uint64_t frame, int held);
+void release_scripted_pointer(const SDL_Event& event);
 // Initial inline actions, or an explicit @file whose append-only actions are polled only in diagnostics.
 void configure_scripted_input(std::string_view text);
 // Inspect the click selection without borrowing game graphics objects or moving its camera.

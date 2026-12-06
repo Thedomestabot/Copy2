@@ -2,6 +2,7 @@
 // Copyright (c) 2026 the OpenRAC contributors
 #include "enhanced/tools/baker/sources/activation.h"
 
+#include <algorithm>
 #include <bit>
 #include <cfenv>
 #include <cmath>
@@ -13,33 +14,33 @@
 
 namespace openrac::lighting {
 namespace {
-// Normalises the optional world-space travel direction; null restores authored light sets.
-std::optional<Float3> read_sunlight_direction(const json::Value& value) {
-    // A mod can clear a direction inherited from the level profile.
+std::optional<Float3> read_world_coordinates(const json::Value& value, std::string_view field) {
     if (value.is_null()) {
         return std::nullopt;
     }
-
-    // Directions contain exactly three coordinates, with Z as height.
     if (!value.is_array() || value.items().size() != 3) {
-        throw std::runtime_error("sunlight_direction requires three finite coordinates or null");
+        throw std::runtime_error(std::string(field) + " requires three finite coordinates or null");
     }
-
-    Float3 direction{};
-
-    for (unsigned axis = 0; axis < direction.size(); ++axis) {
+    Float3 coordinates{};
+    for (unsigned axis = 0; axis < coordinates.size(); ++axis) {
         const double component = value[axis].number();
-
-        // Bound components before narrowing and normalising the vector.
         if (!value[axis].is_number() || !std::isfinite(component) || std::abs(component) > 1e6) {
             throw std::runtime_error(
-                "sunlight_direction requires finite coordinates within 1000000"
+                std::string(field) + " requires finite coordinates within 1000000"
             );
         }
-
-        direction[axis] = static_cast<float>(component);
+        coordinates[axis] = static_cast<float>(component);
     }
+    return coordinates;
+}
 
+// Normalises the optional world-space travel direction; null restores authored light sets.
+std::optional<Float3> read_sunlight_direction(const json::Value& value) {
+    auto coordinates = read_world_coordinates(value, "sunlight_direction");
+    if (!coordinates) {
+        return std::nullopt;
+    }
+    auto& direction = *coordinates;
     const double length = std::hypot(static_cast<double>(direction[0]), direction[1], direction[2]);
 
     // A zero vector cannot define a sun or shadow projection.
@@ -51,7 +52,7 @@ std::optional<Float3> read_sunlight_direction(const json::Value& value) {
         component = static_cast<float>(component / length);
     }
 
-    return direction;
+    return coordinates;
 }
 
 // Reads room-local absolute surface gains without changing shared texture emission definitions.
@@ -131,6 +132,62 @@ BakeTraversalSettings read_traversal_profile(
     return result;
 }
 
+std::optional<GlobalEnvironmentProbe> read_global_probe(const json::Value& value) {
+    if (value.is_null()) {
+        return std::nullopt;
+    }
+    if (!value.is_object() || value.members().size() > 1
+        || (!value.members().empty() && !value.members().contains("origin"))) {
+        throw std::runtime_error(
+            "environment global_probe requires an object with optional origin"
+        );
+    }
+    return GlobalEnvironmentProbe{
+        read_world_coordinates(value["origin"], "environment global_probe origin")
+    };
+}
+
+std::vector<AuthoredEnvironmentVolume> read_authored_volumes(const json::Value& value) {
+    if (!value.is_array() || value.items().size() > kEnvironmentProbeLimit) {
+        throw std::runtime_error("environment authored_volumes requires a bounded array");
+    }
+    std::vector<AuthoredEnvironmentVolume> result;
+    bool whole_level = false;
+    for (const auto& volume : value.items()) {
+        if (volume.members().contains("bounds")) {
+            const auto& members = volume.members();
+            if (whole_level || volume["bounds"].string() != "level"
+                || members.size() > 1 + std::size_t(members.contains("origin"))) {
+                throw std::runtime_error(
+                    "expected at most one reflection volume with level bounds"
+                );
+            }
+            whole_level = true;
+            result.push_back(
+                {.origin = read_world_coordinates(volume["origin"], "reflection volume origin"),
+                 .level_bounds = true}
+            );
+            continue;
+        }
+        for (const auto& [key, ignored] : volume.members()) {
+            if (key != "minimum" && key != "maximum" && key != "origin") {
+                throw std::runtime_error("unknown authored reflection volume field: " + key);
+            }
+        }
+        const auto lo = read_world_coordinates(volume["minimum"], "reflection volume minimum");
+        const auto hi = read_world_coordinates(volume["maximum"], "reflection volume maximum");
+        if (!lo || !hi) {
+            throw std::runtime_error("reflection volumes require minimum and maximum coordinates");
+        }
+        AuthoredEnvironmentVolume box{
+            *lo, *hi, read_world_coordinates(volume["origin"], "reflection volume origin")
+        };
+        box.origin = box.bounded_origin();
+        result.push_back(box);
+    }
+    return result;
+}
+
 // Shared strict reflection schema, including partial overrides in a mod profile.
 EnvironmentBakeSettings read_environment_profile(
     const json::Value& value, EnvironmentBakeSettings result
@@ -140,12 +197,36 @@ EnvironmentBakeSettings read_environment_profile(
     }
 
     for (const auto& [key, setting] : value.members()) {
+        if (key == "authored_volumes") {
+            result.authored_volumes = read_authored_volumes(setting);
+            result.global_probe.reset();
+            if (!result.authored_volumes.empty() && !value.members().contains("enabled")) {
+                result.enabled = true;
+            }
+            continue;
+        }
+        if (key == "global_probe") {
+            if (value.members().contains("authored_volumes")) {
+                continue;
+            }
+            std::erase_if(result.authored_volumes, [](const auto& volume) {
+                return volume.level_bounds;
+            });
+            result.global_probe = read_global_probe(setting);
+            if (result.global_probe && !value.members().contains("enabled")) {
+                result.enabled = true;
+            }
+            continue;
+        }
         if (key == "enabled" || key == "merge_enabled") {
             if (setting.type() != json::Value::Type::Bool) {
                 throw std::runtime_error("environment enabled requires a boolean");
             }
 
             (key == "enabled" ? result.enabled : result.merge_enabled) = setting.boolean();
+            if (key == "enabled") {
+                result.require_full_coverage = true;
+            }
             continue;
         }
 
@@ -315,6 +396,47 @@ void apply_profile(const std::filesystem::path& path, LevelBakeProfile& profile)
             bake.surface_emission_regions = read_surface_emission_regions(value);
         } else if (key == "surface_emission_scale") {
             bake.surface_emission_scale = number(value, 0, 1e6);
+        } else if (key == "area_lights") {
+            if (!value.is_array() || value.items().size() > 64) {
+                fail("area_lights must be an array of at most 64 rectangles");
+            }
+            profile.area_lights.clear();
+            for (const auto& light : value.items()) {
+                profile.area_lights.push_back(
+                    {vector(light["position"], -1e6),
+                     vector(light["axis_u"], -1e6),
+                     vector(light["axis_v"], -1e6),
+                     vector(light["radiance"], 0)}
+                );
+            }
+        } else if (key == "directional_light_gains") {
+            if (!value.is_object() || !value["primary"].is_number() || !value["fill"].is_number()) {
+                fail("directional_light_gains requires primary and fill gains");
+            }
+            profile.directional_light_gains =
+                std::array{number(value["primary"], 0, 16), number(value["fill"], 0, 16)};
+        } else if (key == "look_regions") {
+            if (!value.is_array() || value.items().size() > kProbeLookRegions) {
+                fail("look_regions must be an array of at most 12 boxes");
+            }
+            profile.look_regions.clear();
+            for (const auto& box : value.items()) {
+                const auto& bounds = box["bounds"];
+                if (bounds.items().size() != 6) {
+                    fail("look region bounds require six coordinates");
+                }
+                ProbeLookRegion region;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    region.minimum[axis] = number(bounds[axis], -1e6, 1e6);
+                    region.maximum[axis] = number(bounds[axis + 3], -1e6, 1e6);
+                    if (region.maximum[axis] <= region.minimum[axis]) {
+                        fail("look region bounds must have positive extent");
+                    }
+                }
+                region.feather = number(box["feather"], .01, 256);
+                region.diffuse_gain = number(box["diffuse_gain"], 0, 2);
+                profile.look_regions.push_back(region);
+            }
         } else if (key == "sky_intensity") {
             bake.sky_intensity = number(value, 0, 1e6);
         } else if (key == "sky_weight") {
@@ -339,6 +461,30 @@ void apply_profile(const std::filesystem::path& path, LevelBakeProfile& profile)
             bake.terrain_vertex_albedo_strength = number(value, 0, 1);
         } else if (key == "rays") {
             bake.rays_per_probe = integer(value, 16, 1048576);
+            profile.explicit_ray_policy = true;
+            if (root["adaptive_rays"].is_null()) {
+                bake.adaptive_rays = false;
+            }
+        } else if (key == "adaptive_rays") {
+            if (value.type() != json::Value::Type::Bool) {
+                fail("adaptive_rays requires a boolean");
+            }
+            bake.adaptive_rays = value.boolean();
+            profile.explicit_ray_policy = true;
+        } else if (key == "adaptive_split_visibility" || key == "adaptive_stratified_directions") {
+            if (value.type() != json::Value::Type::Bool) {
+                fail("adaptive sampling options require booleans");
+            }
+            if (key == "adaptive_split_visibility") {
+                profile.legacy_sampling.split_visibility = value.boolean();
+            } else {
+                profile.legacy_sampling.sobol = value.boolean();
+            }
+        } else if (key == "nearby_mesh_lights") {
+            if (value.type() != json::Value::Type::Bool) {
+                fail("nearby_mesh_lights requires a boolean");
+            }
+            profile.legacy_nearby_lights = value.boolean();
         } else if (key == "bounces") {
             bake.bounces = integer(value, 0, 32);
         } else if (key == "seed") {
@@ -355,6 +501,20 @@ void apply_profile(const std::filesystem::path& path, LevelBakeProfile& profile)
             profile.environment = read_environment_profile(value, profile.environment);
         } else if (key == "playable_space") {
             bake.traversal = read_traversal_profile(value, bake.traversal);
+        } else if (key == "playable_areas") {
+            if (!value.is_array() || value.items().size() > 4096) {
+                fail("playable_areas requires an array of at most 4096 boxes");
+            }
+            profile.playable_areas.clear();
+            for (const auto& area : value.items()) {
+                PlayableArea box{vector(area["minimum"], -1e6f), vector(area["maximum"], -1e6f)};
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    if (box.minimum[axis] > box.maximum[axis]) {
+                        fail("playable area minimum exceeds maximum");
+                    }
+                }
+                profile.playable_areas.push_back(box);
+            }
         } else if (key == "water_sources") {
             // The offline source decoder owns the detailed table schema.
             if (!value.is_object()) {
@@ -401,14 +561,27 @@ LevelBakeProfile load_level_bake_profile(
     } rounding;
 
     LevelBakeProfile profile;
+    bool has_placement_inputs = false;
+    if (std::filesystem::is_regular_file(directory / "bake-inputs/gameplay.bin")) {
+        json::Value manifest;
+        std::string error;
+        has_placement_inputs =
+            json::parse_file((directory / "manifest.json").string(), manifest, error)
+            && !manifest["collision"].is_null();
+    }
+    if (has_placement_inputs) {
+        profile.environment.enabled = true;
+        profile.environment.require_full_coverage = false;
+    }
     apply_profile(directory / "probe-bake.json", profile);
 
     if (!overrides.empty()) {
         apply_profile(overrides / "probe-bake.json", profile);
     }
 
-    // Scene strategy has no playable-floor graph for local reflection capture placement.
-    if (profile.strategy == BakeStrategy::Scene) {
+    // Scene GI also serves background exports that have no data for reflection placement.
+    if (profile.strategy == BakeStrategy::Scene && !has_placement_inputs
+        && !profile.environment.has_authored_placement()) {
         profile.environment.enabled = false;
     }
 
@@ -417,7 +590,12 @@ LevelBakeProfile load_level_bake_profile(
 
 bool bake_identity_supported(std::string_view game, std::string_view version) {
     return (game == "rac1" && (version == "pal" || version == "ntsc"))
-           || (game == "rac2" && version == "ntsc");
+           || (game == "rac2" && (version == "ntsc" || version == "pal" || version == "ntsc2"))
+           || (game == "rac3" && (version == "pal" || version == "ntsc"));
+}
+
+int highest_level(std::string_view game) {
+    return game == "rac3" ? 53 : game == "rac2" ? 30 : 18;
 }
 
 bool bake_identity_supported(std::string_view game_version) {
@@ -445,7 +623,7 @@ ProbeAssetLoader::ProbeAssetLoader(const scene::LevelData& level, const ProbeAct
     m_scene_hash = probe_activation_hash(level, expected.light_set, expected.environment);
 }
 
-ProbeVolume ProbeAssetLoader::load(
+ProbeVolume ProbeAssetLoader::read(
     const std::filesystem::path& path, bool expand_linear_maps
 ) const {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -474,18 +652,66 @@ ProbeVolume ProbeAssetLoader::load(
         throw std::runtime_error("probe game version or level does not match loaded scene");
     }
 
-    if (volume.grid.settings_hash != probe_bake_settings_hash(volume.grid, m_bake)) {
-        throw std::runtime_error(
-            "probe bake settings differ; check OPENRAC_PROBE_RAYS and rebake if needed"
-        );
-    }
-
     if (volume.grid.scene_hash != m_scene_hash) {
         throw std::runtime_error(
             "stale probe scene or different lighting inputs; rebake this level"
         );
     }
 
+    return volume;
+}
+
+void ProbeAssetLoader::validate_settings(const ProbeVolume& volume) const {
+    const auto* legacy = m_legacy_sampling ? &*m_legacy_sampling : nullptr;
+    if (volume.grid.settings_hash != probe_bake_settings_hash(volume.grid, m_bake, legacy)) {
+        throw std::runtime_error(
+            "probe bake settings differ; check OPENRAC_PROBE_RAYS and rebake if needed"
+        );
+    }
+}
+
+ProbeVolume ProbeAssetLoader::load(
+    const std::filesystem::path& path, bool expand_linear_maps
+) const {
+    auto volume = read(path, expand_linear_maps);
+    validate_settings(volume);
+    return volume;
+}
+
+ProbeVolume ProbeAssetLoader::load_with_previous_defaults(
+    const std::filesystem::path& path, const LevelBakeProfile& profile, bool expand_linear_maps
+) {
+    auto volume = read(path, expand_linear_maps);
+    if (volume.grid.settings_hash == probe_bake_settings_hash(volume.grid, m_bake)) {
+        return volume;
+    }
+    auto previous = m_bake;
+    auto legacy = profile.legacy_sampling;
+    const auto accept = [&] {
+        if (volume.grid.settings_hash == probe_bake_settings_hash(volume.grid, previous, &legacy)) {
+            m_bake = previous;
+            m_legacy_sampling = legacy;
+            return true;
+        }
+        return false;
+    };
+    legacy.nearby_lights = profile.legacy_nearby_lights.value_or(previous.adaptive_rays);
+    if (accept()) {
+        return volume;
+    }
+    if (!profile.legacy_nearby_lights) {
+        legacy.nearby_lights = false;
+        if (accept()) {
+            return volume;
+        }
+    }
+    if (!profile.explicit_ray_policy) {
+        previous.adaptive_rays = false;
+        if (accept()) {
+            return volume;
+        }
+    }
+    validate_settings(volume);
     return volume;
 }
 

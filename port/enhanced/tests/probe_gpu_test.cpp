@@ -11,18 +11,23 @@
 #include "enhanced/lighting/probes.h"
 #include "enhanced/renderer/gtao.h"
 #include "enhanced/tests/gpu_probe_fixture.h"
+#include "enhanced/tests/material_surface_gpu.h"
 #include "enhanced/tests/probe_receiver_normals.h"
 #include "enhanced/viewer/probe_lighting.h"
 #include "enhanced/viewer/scene_lighting.h"
 #include "enhanced_viewer_shaders.h"
-#include "renderer/framebuffer.h"
-#include "renderer/gl.h"
-#include "renderer/render_opt.h"
+#include "renderer/gl/framebuffer.h"
+#include "renderer/gl/gl.h"
+#include "renderer/settings/render_opt.h"
 #if defined(OPENRAC_VULKAN)
+#include "renderer/vulkan/graph/graph_execution.h"
 #include "renderer/vulkan/vkgl.h"
 #endif
 #include "scene/level_renderer.h"
+#include "scene/mesh_winding.h"
+#include "scene/object_preview.h"
 #include "tests/check.h"
+#include "tests/graph_fixture.h"
 #include "tests/render_test_timing.h"
 #include "tests/renderer_gl_context.h"
 using namespace openrac;
@@ -150,7 +155,7 @@ void check(
         glUniform4fv(shader.uniform("positions"), 8, positions[0].data());
         glUniform4fv(shader.uniform("normals"), 8, normals[0].data());
         glBindVertexArray(vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
         const auto pixels = frame.read_rgba();
 
         if (zero_weight_reference) {
@@ -161,7 +166,7 @@ void check(
             glUniform3f(reference.uniform("test_camera"), 16, 16, 20);
             glUniform4fv(reference.uniform("positions"), 8, positions[0].data());
             glUniform4fv(reference.uniform("normals"), 8, normals[0].data());
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
             CHECK(frame.read_rgba() == pixels);
         }
 
@@ -255,7 +260,7 @@ void coverage_seam(
         glUniform4fv(shader.uniform("positions"), 8, points[0].data());
         glUniform4fv(shader.uniform("normals"), 8, directions[0].data());
         glBindVertexArray(vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
         const auto pixels = frame.read_rgba();
 
         for (unsigned i = 0; i < 8; ++i) {
@@ -310,7 +315,9 @@ void material_path(
 ) {
     scene::LevelData level;
     level.light_sets.resize(256);
-    const Float3 triangle_positions[] = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}};
+    level.light_sets[6] = -1;
+    // Keep the receiver in front of the camera; a coplanar eye makes Fresnel fully grazing.
+    const Float3 triangle_positions[] = {{-1, -1, -.5f}, {1, -1, -.5f}, {0, 1, -.5f}};
 
     for (const auto& p : triangle_positions) {
         scene::Vertex vtx{};
@@ -377,8 +384,28 @@ void material_path(
 
     level.materials.back().emission_contrast = emission_contrast;
     scene::Model model;
+    // Material inference uses exported model names; an unnamed mesh denotes the sky.
+    model.name = layer == scene::Layer::Mobys    ? "moby_7.glb"
+                 : layer == scene::Layer::Ties   ? "tie_7.glb"
+                 : layer == scene::Layer::Shrubs ? "shrub_7.glb"
+                                                 : "terrain.glb";
     model.primitives.push_back({0, 3, 0});
     level.models.push_back(model);
+    {
+        // This matrix measures diffuse GI, direct light and emission. Use a neutral Lit
+        // material so changing the default optical finish cannot contaminate those signals.
+        // The environment GPU tests exercise the production specular response separately.
+        const auto catalog = materials::parse_catalog(
+            R"({"version":1,"overrides":[
+          {"id":"diffuse-receiver","match":{"model":")"
+            + model.name
+            + R"("},"set":{"type":"lit","surface":{"reflectivity":0},"reflection":{"strength":0}}}]})"
+        );
+        CHECK(catalog);
+        const auto assets = scene::identify_materials(level, *catalog);
+        CHECK(assets);
+        level.material_bindings = scene::resolve_materials(*assets, *catalog).value();
+    }
     scene::Instance instance;
 
     // The packed slot supplies the same artistic tint as the moby fixture through a different path.
@@ -457,6 +484,43 @@ void material_path(
 
     renderer.render(input, {frame.id(), 32, 32});
     auto after = frame.read_rgba();
+
+    if (layer == scene::Layer::Terrain && !textured_emission) {
+        scene.set_probe_view(0);
+        renderer.render(input, {frame.id(), 32, 32});
+        const auto fallback = frame.read_rgba();
+
+        auto* lighting = scene.level_lighting();
+        lighting->set_coverage_view(true);
+        CHECK(lighting->coverage_view());
+        renderer.render(input, {frame.id(), 32, 32});
+        const auto coverage = frame.read_rgba();
+        CHECK(coverage[at] < 8 && coverage[at + 1] > 64);
+        CHECK(coverage != fallback);
+
+        lighting->set_review_view(0);
+        CHECK(lighting->mode() == 0);
+        renderer.render(input, {frame.id(), 32, 32});
+        CHECK(frame.read_rgba() == fallback);
+        lighting->set_review_view(std::nullopt);
+        CHECK(lighting->coverage_view());
+
+        lighting->set_coverage_view(false);
+        CHECK(!lighting->coverage_view() && lighting->mode() == 0);
+        renderer.render(input, {frame.id(), 32, 32});
+        CHECK(frame.read_rgba() == fallback);
+
+        scene.set_probe_view(4);
+        CHECK(lighting->mode() == 1);
+        lighting->set_coverage_view(std::nullopt);
+        CHECK(lighting->coverage_view());
+        scene.set_probe_lighting(false, 1.2f);
+        renderer.render(input, {frame.id(), 32, 32});
+        CHECK(frame.read_rgba() == fallback);
+
+        scene.set_probe_view(1);
+        scene.set_probe_lighting(true, 1.2f);
+    }
 
     if (authored_tint) {
         CHECK(std::abs(int(after[at]) - 64) <= 1 && std::abs(int(after[at + 1]) - 128) <= 1);
@@ -608,7 +672,7 @@ void material_path(
         );
         std::array<float, 64> points{};
         points[0] = points[1] = points[2] = 1;
-        points[6] = 1;
+        points[6] = .5f;  // One unit above the receiver, halfway through the light's radius.
         points[7] = 2;
         scene.set_point_lights(points);
         renderer.render(input, {frame.id(), 32, 32});
@@ -660,12 +724,73 @@ void material_path(
         }
     }
 
+    if (layer == scene::Layer::Terrain && !glow) {
+        input.after_world_depth = {};
+        input.gtao = false;
+        scene.set_probe_lighting(true, 1.2f);
+        // Going Commando terrain keeps its probe contribution and responds to directional RGB.
+        // Neither an authored point light nor the original vertex path should affect it.
+        volume.grid.game_version = "rac2-ntsc";
+        CHECK(
+            lighting::scene_lighting(scene)
+                ->set_probe_volume(openrac::test::gpu_probes(volume), error)
+        );
+        renderer.render(input, {frame.id(), 32, 32});
+        CHECK(frame.read_rgba()[at] > 0);
+        scene.set_probe_lighting(true, 0);
+        lighting::scene_lighting(scene)->set_sunlight_colour(Float3{0, 0, .4f});
+        renderer.render(input, {frame.id(), 32, 32});
+        const auto sunlight = frame.read_rgba();
+        CHECK(sunlight[at] == 0 && sunlight[at + 1] == 0 && sunlight[at + 2] > 64);
+
+        std::array<float, 64> point{};
+        point[1] = 1.f;
+        point[6] = 1.f;
+        point[7] = 4.f;
+        scene.set_point_lights(point);
+        scene.set_terrain_point_lights(true);
+        renderer.render(input, {frame.id(), 32, 32});
+        CHECK(frame.read_rgba() == sunlight);
+
+        volume.grid.game_version = "rac2-pal";
+        CHECK(
+            lighting::scene_lighting(scene)
+                ->set_probe_volume(openrac::test::gpu_probes(volume), error)
+        );
+        renderer.render(input, {frame.id(), 32, 32});
+        CHECK(frame.read_rgba() == sunlight);
+    }
+
     renderer.clear_renderers();
     scene.release();
     frame.release();
 }
 
 // Actual blended mesh passes must preserve alpha coverage, ordering and GI outside opaque depth.
+void closed_shell_winding() {
+    // A tetrahedron with separate vertices on each face, as at mesh material seams.
+    constexpr std::array<Float3, 4> points{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    constexpr std::array faces{0, 1, 2, 0, 1, 3, 0, 3, 2, 1, 2, 3};
+    std::array<scene::Vertex, 12> vertices{};
+    std::array<std::uint32_t, 12> indices{};
+    for (unsigned i = 0; i < faces.size(); ++i) {
+        std::ranges::copy(points[faces[i]], vertices[i].position);
+        indices[i] = i;
+    }
+    CHECK(scene::repair_mesh_winding(vertices, indices) == 1);
+    CHECK((std::array{indices[0], indices[1], indices[2]} == std::array{0u, 2u, 1u}));
+    CHECK(scene::repair_mesh_winding(vertices, indices) == 0);
+    for (unsigned i = 0; i < indices.size(); i += 3) {
+        std::swap(indices[i + 1], indices[i + 2]);
+    }
+    CHECK(scene::repair_mesh_winding(vertices, indices) == 4);
+    auto duplicate = std::vector<std::uint32_t>(indices.begin(), indices.end());
+    duplicate.insert(duplicate.end(), {0, 1, 2});
+    const auto before = duplicate;
+    CHECK(scene::repair_mesh_winding(vertices, duplicate) == 0);
+    CHECK(duplicate == before);
+}
+
 void translucent_region_scene(
     const lighting::ProbeVolume& base, const std::vector<lighting::ProbeVolume>& regions
 ) {
@@ -696,6 +821,31 @@ void translucent_region_scene(
         model.primitives.push_back({0, 3, material});
         level.models.push_back(model);
     }
+    // Two translucent faces in one material run, with the near face stored first.
+    const auto shell_vertices = level.vertices;
+    for (int face = 0; face < 2; ++face) {
+        for (auto vtx : shell_vertices) {
+            vtx.position[2] = face == 0 ? .5f : 0.f;
+            vtx.colour[0] = face == 0 ? 1.f : 0.f;
+            vtx.colour[1] = 0.f;
+            vtx.colour[2] = face == 0 ? 0.f : 1.f;
+            vtx.normal[2] = face == 0 ? 1.f : -1.f;
+            level.vertices.push_back(vtx);
+        }
+    }
+    level.indices.insert(level.indices.end(), {3, 4, 5, 6, 8, 7});
+    scene::Material shell_material;
+    shell_material.cutout = true;
+    shell_material.colour[3] = .5f;
+    level.materials.push_back(shell_material);
+    scene::Model shell;
+    shell.min = {-1, -1, 0};
+    shell.max = {1, 1, .5f};
+    shell.primitives.push_back({3, 6, 2});
+    level.models.push_back(shell);
+    level.indices.insert(level.indices.end(), {3, 5, 4, 6, 8, 7});
+    shell.primitives[0].first_index = 9;
+    level.models.push_back(shell);
     level.instances[std::size_t(scene::Layer::Terrain)].push_back({});
     renderer::Renderer renderer;
     scene::LevelScene scene;
@@ -746,6 +896,35 @@ void translucent_region_scene(
         CHECK(target.read_rgba() == reference);
     }
     CHECK(selections == 8);
+    scene.set_probe_view(0);
+    input.after_world_depth = {};
+    input.clear_colour = {0, 0, 0, 1};
+    scene.set_instances(scene::Layer::Terrain, {});
+    scene.set_instances(scene::Layer::Mobys, {});
+    scene::Instance shell_instance;
+    shell_instance.model = 2;
+    scene.set_instances(scene::Layer::Ties, {shell_instance});
+    const unsigned centre = (9 * 35 + 17) * 4;
+    renderer.render(input, {target.id(), 35, 19});
+    const auto stored_order = target.read_rgba();
+    CHECK(stored_order[centre + 2] > stored_order[centre]);
+    input.transparent_back_faces_first = true;
+    renderer.render(input, {target.id(), 35, 19});
+    const auto back_faces_first = target.read_rgba();
+    CHECK(back_faces_first[centre] > back_faces_first[centre + 2]);
+    CHECK(back_faces_first[centre + 2] > 0);
+    input.transparent_back_faces_first = false;
+    renderer.render(input, {target.id(), 35, 19});
+    CHECK(target.read_rgba() == stored_order);
+    shell_instance.model = 3;
+    scene.set_instances(scene::Layer::Ties, {shell_instance});
+    scene.prepare_transparent_winding(level);
+    input.transparent_back_faces_first = true;
+    renderer.render(input, {target.id(), 35, 19});
+    CHECK(target.read_rgba() == back_faces_first);
+    input.transparent_back_faces_first = false;
+    renderer.render(input, {target.id(), 35, 19});
+    CHECK(target.read_rgba() == stored_order);
     scene.release();
     renderer.release();
     renderer::render_opt::reset();
@@ -801,6 +980,12 @@ void compute_regions(renderer::Shader&, renderer::FrameBuffer&, unsigned vao) {
             local.dimensions[0] = 13;
         }
 
+        if (i == 3) {
+            local.origin[0] = -1;
+            local.spacing[0] = 0.03125f;
+            local.dimensions[0] = 25;
+        }
+
         auto region = lighting::ProbeVolume::allocate(local);
         fill(
             region,
@@ -809,6 +994,14 @@ void compute_regions(renderer::Shader&, renderer::FrameBuffer&, unsigned vao) {
             : i == 34           ? Float3{1, 1, 0}
                                 : Float3{1, 0, 1}
         );
+        if (i == 3) {
+            // This finer grid has only one valid corner near the checked overlap pixel.
+            for (auto& p : region.probes) {
+                p.valid = false;
+            }
+            const auto nx = local.dimensions[0], ny = local.dimensions[1];
+            region.probes[9 + nx * (4 + ny * 3)].valid = true;
+        }
         regions.push_back(std::move(region));
     }
 
@@ -932,7 +1125,7 @@ void main() {
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, depth);
             glBindVertexArray(vao);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
             return target.read_rgba();
         };
         const auto tiled = draw(1), reference = draw(2);
@@ -959,6 +1152,10 @@ void main() {
             std::printf("Translucent probe candidates: %u -> %u\n", full_total, broad_total);
             count_candidates = false;
             // Green, blue and yellow locals must coexist in one image.
+            const Float3 receiver{2.f * 4.5f / 35.f - 1, 2.f * 8.5f / 19.f - 1, 0};
+            const float weak_support =
+                lighting::probe_grid_support(regions[3], receiver, {0, 0, 1}, .02f, {});
+            CHECK(weak_support > 0 && weak_support < .2f);
             CHECK(tiled[(8 * width + 4) * 4 + 1] > 0);
             CHECK(
                 tiled[(8 * width + 4) * 4] > 0 && tiled[(8 * width + 4) * 4 + 2] > 0
@@ -1027,6 +1224,7 @@ void main() {
         target.release();
     }
 
+    closed_shell_winding();
     translucent_region_scene(base, regions);
     CHECK(glGetError() == GL_NO_ERROR);
     probes.release();
@@ -1055,29 +1253,33 @@ struct RegionLookup {
         glDisable(GL_BLEND);
         glDisable(GL_CULL_FACE);
         glBindVertexArray(vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
         const auto pixels = target.read_rgba();
         std::vector<std::pair<float, unsigned>> expected;
 
         for (unsigned i = 0; i < grids.size(); ++i) {
             const auto& grid = grids[i];
-            const float cosine = grid.frame.axis[0];
-            const float sine = grid.frame.axis[1];
-            const float right =
-                grid.origin[0] + std::max(0.f, cosine * .001f) + std::max(0.f, -sine * .2f);
-            const float left =
-                grid.origin[0] + std::min(0.f, cosine * .001f) + std::min(0.f, -sine * .2f);
+            float left = INFINITY, right = -INFINITY;
+            for (unsigned corner = 0; corner < 8; ++corner) {
+                const auto p = grid.frame.to_world(
+                    {corner & 1 ? .001f : 0.f, corner & 2 ? .2f : 0.f, corner & 4 ? .2f : 0.f}
+                );
+                left = std::min(left, grid.origin[0] + p[0]);
+                right = std::max(right, grid.origin[0] + p[0]);
+            }
             if (left + view.view[12] > 1.0f || right + view.view[12] < -1.0f) {
                 continue;
             }
 
-            const float x = view.position[0] - grid.origin[0];
-            const float y = view.position[1] - grid.origin[1];
-            const float local_x = x * cosine + y * sine;
-            const float local_y = -x * sine + y * cosine;
-            const float dx = local_x - std::clamp(local_x, 0.f, .001f);
-            const float dy = local_y - std::clamp(local_y, 0.f, .2f);
-            expected.emplace_back(dx * dx + dy * dy, i);
+            auto local = grid.frame.to_local(
+                {view.position[0] - grid.origin[0],
+                 view.position[1] - grid.origin[1],
+                 view.position[2] - grid.origin[2]}
+            );
+            const float dx = local[0] - std::clamp(local[0], 0.f, .001f);
+            const float dy = local[1] - std::clamp(local[1], 0.f, .2f);
+            const float dz = local[2] - std::clamp(local[2], 0.f, .2f);
+            expected.emplace_back(dx * dx + dy * dy + dz * dz, i);
         }
 
         std::sort(expected.begin(), expected.end());
@@ -1137,6 +1339,8 @@ std::vector<lighting::ProbeGrid> closest_region_grids() {
         grids[i].dimensions = {2, 2, 2};
         const float angle = float(i % 7) * .17f;
         grids[i].frame.axis = {std::cos(angle), std::sin(angle)};
+        grids[i].frame.pitch = {std::cos(angle * .3f), std::sin(angle * .3f)};
+        grids[i].frame.roll = {std::cos(angle * .7f), std::sin(angle * .7f)};
     }
 
     grids[1022].origin[0] = 0;  // Equal distance must keep the smaller ID first.
@@ -1311,7 +1515,7 @@ void camera_regions(renderer::Shader& shader, renderer::FrameBuffer& frame, unsi
             glUniform4fv(shader.uniform("positions"), 8, points[0].data());
             glUniform4fv(shader.uniform("normals"), 8, directions[0].data());
             glBindVertexArray(vao);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
             const auto pixels = frame.read_rgba();
 
             for (unsigned i = 0; i < 8; ++i) {
@@ -1366,7 +1570,18 @@ void dense_sphere_fade() {
         glDepthMask(GL_TRUE);
         glClearDepth(0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        probes.draw_spheres(input, state);
+        // The live diagnostic draws inside a declared world bucket, not an unscoped GL callback.
+#if defined(OPENRAC_VULKAN)
+        if (is_vulkan()) {
+            vkgl::GraphExecution bucket;
+            bucket.add_pass(bucket.make_pass("mobys"));
+            const auto result = bucket.run([&](unsigned) { probes.draw_spheres(input, state); });
+            CHECK(result);
+        } else
+#endif
+        {
+            probes.draw_spheres(input, state);
+        }
         return frame.read_rgba()[(16 * 32 + 16) * 4 + 1];
     };
     probes.update_regions({0, 0, 0}, 0.125f);
@@ -1449,17 +1664,20 @@ void sphere_overlay() {
     // rather than the nominal x=-0.5 position.
     volume.probes[0].offset = {0.5f, 0, 0};
     volume.probes[0].relocated = true;
+    volume.probes[1].valid = false;
     lighting::ProbeLighting probes;
     std::string error;
     CHECK(probes.upload(openrac::test::gpu_probes(volume), error));
     probes.show_spheres = true;
     renderer::FrameBuffer frame;
-    CHECK(frame.create(32, 32, error));
+    constexpr int width = 320, height = 32;
+    CHECK(frame.create(width, height, error));
     renderer::TexturePool textures;
-    renderer::RenderState state{textures, {frame.id(), 32, 32}, {}};
+    renderer::RenderState state{textures, {frame.id(), width, height}, {}};
     renderer::FrameInput input;
+    input.camera.projection[0] = .1f;
     glBindFramebuffer(GL_FRAMEBUFFER, frame.id());
-    glViewport(0, 0, 32, 32);
+    glViewport(0, 0, width, height);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 1);
     glDepthMask(GL_TRUE);
@@ -1467,11 +1685,24 @@ void sphere_overlay() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     probes.draw_spheres(input, state);
     auto pixels = frame.read_rgba();
-    const auto centre = (16 * 32 + 16) * 4;
+    const auto centre = (16 * width + 160) * 4;
     CHECK(pixels[centre] > pixels[centre + 1] && pixels[centre + 1] > pixels[centre + 2]);
-    CHECK(pixels[(16 * 32 + 8) * 4] == 0);
+    CHECK(pixels[(16 * width + 152) * 4] == 0);
     CHECK(state.stats.draw_calls == 1);
     check_sphere_reference(probes, input, state, frame);
+    const auto invalid_centre = (16 * width + 280) * 4;
+    CHECK(pixels[invalid_centre] == 0);
+    probes.show_invalid_slots = true;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    probes.draw_spheres(input, state);
+    pixels = frame.read_rgba();
+    CHECK(pixels[invalid_centre] > pixels[invalid_centre + 1]);
+    CHECK(pixels[invalid_centre + 2] > pixels[invalid_centre + 1]);
+    check_sphere_reference(probes, input, state, frame);
+    probes.show_invalid_slots = false;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    probes.draw_spheres(input, state);
+    CHECK(frame.read_rgba()[invalid_centre] == 0);
     // A nearer opaque surface must hide the placement markers (reverse Z).
     glClearDepth(1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1496,9 +1727,10 @@ void sunlight_rgb_correction() {
     const auto source =
         std::string("#version 410 core\n") + lighting::shaders::probes_glsl + R"glsl(
 uniform float test_visibility;
+uniform vec4 test_selector;
 layout(location = 0) out vec4 result;
 void main() {
-    result = vec4(probe_direct(vec3(0), vec3(0,0,1), vec4(0), test_visibility), 1);
+    result = vec4(probe_direct(vec3(0), vec3(0,0,1), test_selector, test_visibility), 1);
 }
 )glsl";
     CHECK(shader.build("sunlight RGB correction", vertex, source, error));
@@ -1528,7 +1760,7 @@ void main() {
 
     for (float visibility : {1.f, 0.f}) {
         glUniform1f(shader.uniform("test_visibility"), visibility);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
         const auto pixels = frame.read_rgba();
         // The point light stays unchanged; both directionals retain their shadow floor.
         const float floor = visibility > 0 ? 1.f : .1f;
@@ -1542,11 +1774,43 @@ void main() {
     // Upward primary light cannot illuminate the upward receiver; fill and point light stay unchanged.
     glUniform4f(shader.uniform("probe_sunlight_direction"), 0, 0, 1, 1);
     glUniform1f(shader.uniform("test_visibility"), 1);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
     const auto overridden = frame.read_rgba();
     CHECK(std::abs(overridden[0] / 255.f - .2f) < .008f);
     CHECK(std::abs(overridden[1] / 255.f - .1f) < .008f);
     CHECK(std::abs(overridden[2] / 255.f - .1f) < .008f);
+
+    scene::LevelData level;
+    level.light_sets.assign(lights.begin(), lights.end());
+    renderer::TexturePool textures;
+    scene::LevelScene scene;
+    auto& scene_lighting = lighting::use_scene_lighting(scene);
+    CHECK(scene.upload(level, textures, error));
+    const auto check_colour =
+        [&](std::optional<Float3> colour, Float3 expected, int mode, bool fill_enabled) {
+            scene_lighting.set_sunlight_colour(colour);
+            scene.set_directional_light_controls(fill_enabled, std::nullopt, std::nullopt, {1, 1});
+            shader.use();
+            scene.bind_surface_lighting(shader, {});
+            glUniform1i(shader.uniform("probe_mode"), mode);
+            glUniform4f(shader.uniform("test_selector"), 1, 0, 0, 0);
+            glUniform1f(shader.uniform("test_visibility"), 1);
+            glBindFramebuffer(GL_FRAMEBUFFER, frame.id());
+            glViewport(0, 0, 4, 4);
+            glBindVertexArray(vao);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
+            const auto pixels = frame.read_rgba();
+            for (unsigned c = 0; c < 3; ++c) {
+                CHECK(std::abs(pixels[c] / 255.f - expected[c]) < .008f);
+            }
+        };
+    // Set 1 is dark in the fixture. Classic selects it and Enhanced ignores it.
+    check_colour(Float3{.5f, .1f, 0.f}, {}, 0, true);
+    check_colour(Float3{.5f, .1f, 0.f}, {.6f, .15f, .1f}, 3, true);
+    check_colour(std::nullopt, {.3f, .45f, .7f}, 3, true);
+    check_colour(std::nullopt, {.2f, .4f, .6f}, 3, false);
+    scene.set_light_sets(std::vector<float>(256));
+    check_colour(std::nullopt, {.3f, .45f, .7f}, 3, true);
     CHECK(glGetError() == GL_NO_ERROR);
     glDeleteVertexArrays(1, &vao);
     frame.release();
@@ -1618,7 +1882,7 @@ void main() {
             }
 
             glUniform1i(shader.uniform("updated"), updated);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
             const auto read = frame.read_rgba();
 
             if (read[0] != 255 || read[1] != 255 || read[2] != 255 || read[3] != 255) {
@@ -1668,6 +1932,8 @@ void test_wide_probe_atlas(renderer::Shader& shader, renderer::FrameBuffer& fram
 
     for (float angle : {.37f, .7853982f, 1.4f}) {
         volume.grid.frame.axis = {std::cos(angle), std::sin(angle)};
+        volume.grid.frame.pitch = {std::cos(angle * .4f), std::sin(angle * .4f)};
+        volume.grid.frame.roll = {std::cos(angle * .7f), std::sin(angle * .7f)};
         volume.grid.origin = {-4, -4, 0};
         check(volume, shader, frame, vao);
         check(volume, shader, frame, vao, nullptr, true);
@@ -1677,9 +1943,16 @@ void test_wide_probe_atlas(renderer::Shader& shader, renderer::FrameBuffer& fram
 // Runs the complete sampling/material matrix with optional cold native-object lifetimes.
 int main(int argc, char** argv) {
     const bool fresh_programs = argc == 2 && std::string_view(argv[1]) == "--fresh-programs";
+    const bool sphere_overlays = argc == 2 && std::string_view(argv[1]) == "--sphere-overlays";
+    const bool glass_cutouts = argc == 2 && std::string_view(argv[1]) == "--glass-cutouts";
+    const bool chrome_original = argc == 2 && std::string_view(argv[1]) == "--chrome-original";
     // A cold-object run remains available to validate the same complete matrix.
-    if (argc > 1 && !fresh_programs) {
-        std::fprintf(stderr, "usage: probe_gpu_test [--fresh-programs]\n");
+    if (argc > 1 && !fresh_programs && !sphere_overlays && !glass_cutouts && !chrome_original) {
+        std::fprintf(
+            stderr,
+            "usage: probe_gpu_test [--fresh-programs | --sphere-overlays | --glass-cutouts | "
+            "--chrome-original]\n"
+        );
         return 1;
     }
     test::GlContext context;
@@ -1695,6 +1968,22 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if (sphere_overlays || glass_cutouts || chrome_original) {
+        if (chrome_original) {
+            test::test_original_chrome_coverage();
+        } else if (sphere_overlays) {
+            sphere_overlay();
+            dense_sphere_fade();
+        } else {
+            test::test_glass_cutout_coverage();
+        }
+#if defined(OPENRAC_VULKAN)
+        if (gl::is_vulkan()) {
+            CHECK(vkgl::submission_counters().validation_errors == 0);
+        }
+#endif
+        return test::result();
+    }
     test::RenderTestTiming timing("probes");
     compact_texture_uploads();
     std::string fragment = "#version 410 core\n";
@@ -1964,6 +2253,8 @@ void main() {
     material_path(scene::Layer::Ties, 0, false, true);
     material_path(scene::Layer::Shrubs, 0, false, true);
     sphere_overlay();
+    test::test_glass_cutout_coverage();
+    test::test_original_chrome_coverage();
     dense_sphere_fade();
     test::test_probe_receiver_normals();
     rejected_bake_message();

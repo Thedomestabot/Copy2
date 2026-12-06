@@ -1,33 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 the OpenRAC contributors
 //
-// Persistent single-level baking and shared CLI diagnostics/output.
+// Probe transport, output verification, and reflection capture for one prepared level.
 #include "enhanced/tools/baker/batch.h"
 
-#include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
-#include <string_view>
+#include <utility>
+#include <vector>
 
-#include "common/json.h"
+#include "common/log.h"
 #include "common/profiler.h"
 #include "enhanced/lighting/bake_output_queue.h"
 #include "enhanced/lighting/probe_density.h"
-#include "enhanced/lighting/room_layout.h"
 #include "enhanced/tools/baker/output/batch_output.h"
 #include "enhanced/tools/baker/output/density_stage.h"
 #include "enhanced/tools/baker/output/environment_stage.h"
+#include "enhanced/tools/baker/output/gi_hint_report.h"
 #include "enhanced/tools/baker/output/probe_output.h"
 #include "enhanced/tools/baker/output/report.h"
+#include "enhanced/tools/baker/output/structure_placement_report.h"
+#include "enhanced/tools/baker/planning/batch_grids.h"
 #include "enhanced/tools/baker/probe_rounding.h"
 #include "enhanced/tools/baker/sources/probe_fingerprint.h"
-#include "enhanced/tools/baker/sources/probe_grid.h"
 
 namespace fs = std::filesystem;
 
@@ -40,45 +42,12 @@ void require_output(Result<void> result) {
     }
 }
 
-// Fixed names prevent planner input from redirecting writes to unrelated assets.
-struct BatchJob {
-    fs::path path;
-    ProbeGrid grid;
-};
-
-// Allocation policy is level-local and participates in resume through the report identity.
-bake_detail::ProbeDensitySettings density_settings(const std::string& text) {
-    json::Value plan;
-    std::string error;
-
-    if (!json::parse(text, plan, error)) {
-        throw std::runtime_error("invalid probe density plan: " + error);
-    }
-
-    const auto& value = plan["adaptive_density"];
-    bake_detail::ProbeDensitySettings settings;
-
-    if (!value.is_null()) {
-        if (value["enabled"].type() != json::Value::Type::Bool
-            || !value["relative_error"].is_number() || !value["absolute_error"].is_number()) {
-            throw std::runtime_error("invalid adaptive probe settings");
-        }
-
-        settings.enabled = value["enabled"].boolean();
-        settings.relative_error = float(value["relative_error"].number());
-        settings.absolute_error = float(value["absolute_error"].number());
-    }
-
-    settings.validate();
-    return settings;
-}
-
 // A resumed reduced grid is reusable only for this exact fine grid and validation policy.
 std::string density_identity(
     const ProbeGrid& grid, const bake_detail::ProbeDensitySettings& settings
 ) {
     return std::format(
-        "adaptive_source_hash {}\nadaptive_policy 2 {} {} {}\n",
+        "adaptive_source_hash {}\nadaptive_policy 3 {} {} {}\n",
         grid.settings_hash,
         settings.enabled,
         settings.relative_error,
@@ -86,161 +55,6 @@ std::string density_identity(
     );
 }
 
-// Reject malformed vector settings before any volume output is written.
-template <std::size_t N>
-std::array<float, N> plan_vector(const json::Value& value) {
-    if (!value.is_array() || value.items().size() != N) {
-        throw std::runtime_error("invalid probe batch vector");
-    }
-
-    std::array<float, N> result{};
-
-    for (std::size_t i = 0; i < N; ++i) {
-        if (!value[i].is_number() || !std::isfinite(value[i].number())) {
-            throw std::runtime_error("nonfinite probe batch vector");
-        }
-
-        result[i] = static_cast<float>(value[i].number());
-    }
-
-    return result;
-}
-
-// Keeps exact repartitioned cell endpoints; ordinary authored plans still use world bounds.
-ProbeGrid batch_region_grid(
-    const BakeSceneExport& exported, const ProbeGrid& sparse, const json::Value& region
-) {
-    const auto spacing = plan_vector<3>(region["spacing"]);
-
-    // Repartitioned grids already have integer coverage, so float ceil must not expand them again.
-    if (region["lattice_bounds"].is_array()) {
-        return lattice_probe_grid(
-            exported, plan_vector<6>(region["lattice_bounds"]), spacing, sparse.map_resolution
-        );
-    }
-
-    const auto bounds = plan_vector<6>(region["bounds"]);
-    return bounded_probe_grid(
-        exported,
-        {bounds[0], bounds[1], bounds[2]},
-        {bounds[3], bounds[4], bounds[5]},
-        spacing,
-        sparse.map_resolution
-    );
-}
-
-// Optional allocation bounds leave transport geometry and cell-local visibility ranges unchanged.
-ProbeGrid batch_coarse_grid(
-    const BakeSceneExport& exported,
-    const ProbeGrid& sparse,
-    const json::Value& plan,
-    const BakeSettings& settings
-) {
-    auto coarse = sparse;
-
-    // Allocation can follow gameplay coverage while transport still sees the complete scene.
-    if (!plan["coarse_bounds"].is_null()) {
-        const auto bounds = plan_vector<6>(plan["coarse_bounds"]);
-        coarse = bounded_probe_grid(
-            exported,
-            {bounds[0], bounds[1], bounds[2]},
-            {bounds[3], bounds[4], bounds[5]},
-            sparse.spacing,
-            sparse.map_resolution
-        );
-        coarse.game_version = sparse.game_version;
-        coarse.level = sparse.level;
-        coarse.max_distance = sparse.max_distance;
-        coarse.settings_hash = probe_bake_settings_hash(coarse, settings);
-    }
-
-    return coarse;
-}
-
-// Parse all grids first so bad metadata or existing outputs cannot produce a partial fresh bake.
-std::vector<BatchJob> batch_jobs(
-    const BakeSceneExport& exported,
-    const ProbeGrid& sparse,
-    const ProbeBatchOptions& options,
-    std::vector<EnvironmentFloorSample>& floors,
-    bake_detail::RoomLayout& layout
-) {
-    const profiling::Zone timing("Prepare batch grids");
-
-    json::Value plan;
-    std::string error;
-    constexpr std::size_t kMaximumRegions = 1024;  // runtime dense-region limit
-
-    if (!json::parse(options.plan, plan, error) || plan["version"].number() != 1
-        || plan["scene_hash"].string() != std::to_string(exported.scene_hash)
-        || !plan["regions"].is_array() || plan["regions"].items().size() > kMaximumRegions) {
-        throw std::runtime_error("invalid or stale probe batch plan: " + error);
-    }
-
-    const auto coarse = batch_coarse_grid(exported, sparse, plan, options.settings);
-
-    // Sparse-only batches do not fit local grids; reflection placement loads its own floor graph.
-    if (!plan["regions"].items().empty()
-        && fs::exists(options.output_directory / "interior-inference.json")
-        && fs::exists(options.output_directory / "seed-plan.json")) {
-        floors = read_environment_floors(
-            options.output_directory, options.level_directory, options.settings.traversal
-        );
-        layout = bake_detail::prepare_room_layout(
-            exported.scene, floors, options.settings, options.threads
-        );
-    }
-
-    if (!floors.empty()) {
-        write_medial_axis_report(options.output_directory, layout, floors);
-    }
-
-    std::vector<BatchJob> jobs{{options.output_directory / "sparse.orpg", coarse}};
-    const bool adaptive = density_settings(options.plan).enabled;
-
-    for (const auto& region : plan["regions"].items()) {
-        auto grid = batch_region_grid(exported, sparse, region);
-
-        if (!floors.empty()) {
-            grid = bake_detail::fit_room_grid(grid, exported.scene, floors, layout, adaptive);
-        }
-
-        if (!region["max_distance"].is_number()) {
-            throw std::runtime_error("probe batch moment distance missing");
-        }
-
-        grid.max_distance = static_cast<float>(region["max_distance"].number());
-        grid.game_version = sparse.game_version;
-        grid.level = sparse.level;
-        grid.settings_hash = probe_bake_settings_hash(grid, options.settings);
-        grid.validate();
-        jobs.push_back(
-            {options.output_directory / std::format("region-{:03}.orpg", jobs.size() - 1), grid}
-        );
-    }
-
-    for (const auto& job : jobs) {
-        for (const auto& suffix : {"", ".txt", ".tmp", ".txt.tmp"}) {
-            const auto path = job.path.string() + suffix;
-
-            if (!fs::exists(path)) {
-                continue;
-            }
-
-            // Resuming: a write that was cut off is thrown away; a finished grid is checked later.
-            if (options.resume && std::string_view(suffix).ends_with(".tmp")) {
-                fs::remove(path);
-            } else if (!options.resume) {
-                throw std::runtime_error("probe batch output already exists");
-            }
-        }
-    }
-
-    return jobs;
-}
-
-// A grid a stopped bake already wrote, with its report: its bytes, or nothing when either file
-// is missing.
 std::optional<std::vector<std::uint8_t>> finished_bytes(const BatchJob& job) {
     const profiling::Zone timing("Read cached probe asset");
 
@@ -272,30 +86,15 @@ ProbeVolume verify_batch_file(const BatchJob& job, const std::vector<std::uint8_
 }
 }  // namespace
 
-void run_probe_batch(
+ProbeBatchResult run_probe_batch(
     const scene::LevelData& level,
     const BakeSceneExport& exported,
     const ProbeGrid& sparse_grid,
     const ProbeBatchOptions& options,
+    bake_detail::EmissionAverageCache& emission_cache,
     std::ostream& output
 ) {
     const profiling::Zone trace("Bake level batch");
-
-    std::vector<EnvironmentFloorSample> floors;
-    bake_detail::RoomLayout layout;
-    const auto jobs = batch_jobs(exported, sparse_grid, options, floors, layout);
-    auto density = density_settings(options.plan);
-    density.texture_format = options.settings.texture_format;
-    const auto receivers =
-        density.enabled && !floors.empty()
-            ? bake_detail::probe_density_receivers(
-                  exported.scene, floors, layout, options.settings, options.threads
-              )
-            : std::vector<bake_detail::ProbeDensityReceiver>{};
-
-    if (probe_input_hash(level.dir) != options.source_snapshot) {
-        throw std::runtime_error("source level changed during planning; no batch started");
-    }
 
     std::unique_ptr<BakeThreadPool> local_workers;
 
@@ -305,19 +104,49 @@ void run_probe_batch(
     }
 
     auto& workers = options.pool ? *options.pool : *local_workers;
-    auto baker =
-        std::make_unique<ProbeBaker>(exported.scene, options.settings, options.threads, &workers);
+    // Both stages read the same immutable export after interior sources have been prepared.
+    auto baker = std::make_unique<ProbeBaker>(
+        exported.scene, options.settings, options.threads, &workers, &emission_cache
+    );
+    const auto [jobs, floors, layout, spatial, hints, density, structures] =
+        plan_batch_grids(exported, sparse_grid, options, {options.threads, &workers}, output);
+    const auto receivers =
+        density.enabled && !floors.empty()
+            ? bake_detail::probe_density_receivers(
+                  exported.scene, floors, layout, options.settings, options.threads
+              )
+            : std::vector<bake_detail::ProbeDensityReceiver>{};
+
+    if (probe_input_hash(level.dir, level.overrides) != options.source_snapshot
+        || structure_hints_hash(level.dir) != structures.source_sha256) {
+        throw std::runtime_error("source level changed during planning; no batch started");
+    }
+
     const ProbeBakeReport descriptions(level, exported, options.settings, options.light_set);
     std::optional<ProbeVolume> coarse;
     BakeOutputQueue outputs(output);
 
     // Progress over the whole level, in probes: every grid's, the ones kept counted as done.
     std::size_t total = 0, done = 0, shown = 0;
-
-    for (const auto& job : jobs) {
-        total += job.grid.probe_count();
+    std::size_t dense_probes = 0, dense_bytes = 0;
+    const auto planned_storage = [&](const ProbeGrid& grid) {
+        ProbeVolume volume;
+        volume.grid = grid;
+        if (grid.map_resolution == 6) {
+            volume.colour_format = options.settings.texture_format;
+            volume.depth_format = ProbeDepthFormat::Rg16;
+        }
+        return volume;
+    };
+    for (std::size_t i = 1; i < jobs.size(); ++i) {
+        const auto& grid = jobs[i].grid;
+        dense_probes += grid.probe_count();
+        const auto planes = planned_storage(grid).plane_sizes();
+        dense_bytes += std::accumulate(planes.begin(), planes.end(), std::size_t{0});
     }
-
+    total = jobs.front().grid.probe_count() + dense_probes;
+    output << "Planned dense GI: " << jobs.size() - 1 << " grids, " << dense_probes << " probes, "
+           << dense_bytes << " atlas bytes\n";
     output << "Probe batch probes " << total << '\n' << std::flush;
     const auto report_done = [&](std::size_t now) {
         // Each half per cent at most: a level has up to a few million probes.
@@ -335,29 +164,26 @@ void run_probe_batch(
 #endif
         profiling::frame("Probe volumes");
         const auto start = std::chrono::steady_clock::now();
-        const auto identity = density_identity(job.grid, density);
+        auto job_density = density;
+        job_density.enabled = density.enabled && job.kind != BatchGridKind::Hint;
+        const auto identity = density_identity(job.grid, job_density);
         auto final_job = job;
 
         if (options.resume) {
-            if (const auto bytes = finished_bytes(job)) {
+            if (const auto bytes = job.structure ? std::nullopt : finished_bytes(job)) {
                 // Cached validation stays ordered without serialising newly baked outputs.
                 require_output(outputs.finish());
                 try {
                     RuntimeProbeRounding rounding;
                     const auto stored = decode_gpu_probes(*bytes);
-                    const auto expected_format = job.grid.map_resolution == 6
-                                                     ? options.settings.texture_format
-                                                     : ProbeTextureFormat::R11G11B10;
+                    const auto expected = planned_storage(job.grid);
                     // A format switch must not reuse blocks encoded for another device.
-                    const auto expected_depth = job.grid.map_resolution == 6
-                                                    ? ProbeDepthFormat::Rg16
-                                                    : ProbeDepthFormat::Moments;
-                    if (stored.colour_format != expected_format
-                        || stored.depth_format != expected_depth) {
+                    if (stored.colour_format != expected.colour_format
+                        || stored.depth_format != expected.depth_format) {
                         throw std::runtime_error("kept probe grid has another compression format");
                     }
 
-                    if (density.enabled && coarse) {
+                    if (job_density.enabled && coarse) {
                         std::ifstream report_file(job.path.string() + ".txt");
                         const std::string report((std::istreambuf_iterator<char>(report_file)), {});
 
@@ -406,6 +232,21 @@ void run_probe_batch(
             [&](std::size_t baked, std::size_t) { report_done(done + baked); },
             options.threads
         );
+        if (job.structure) {
+            const auto& structure = structures.grids[*job.structure];
+            for (std::size_t i = 0; i < volume.probes.size(); ++i) {
+                auto& probe = volume.probes[i];
+                const auto actual = volume.position(i);
+                auto nominal = actual;
+                for (unsigned a = 0; a < 3; ++a) {
+                    nominal[a] -= probe.offset[a];
+                }
+                if (!structure.mask[i]
+                    || (probe.valid && !structure.relocation_clear(nominal, actual))) {
+                    probe = {};
+                }
+            }
+        }
         done += job.grid.probe_count();
         report_done(done);
         auto owned = std::make_shared<ProbeGridOutput>(
@@ -415,7 +256,7 @@ void run_probe_batch(
             options,
             descriptions,
             receivers,
-            density,
+            job_density,
             {level, options.settings, coarse ? &*coarse : nullptr},
             workers
         };
@@ -445,6 +286,8 @@ void run_probe_batch(
     }
 
     require_output(outputs.finish());
+    report_gi_hints(options.output_directory, hints, output);
+    report_structure_bake(options.output_directory, structures, output);
 
     // Release GI acceleration before constructing reflection capture state.
     baker.reset();
@@ -469,22 +312,26 @@ void run_probe_batch(
         std::filesystem::remove(options.output_directory / "environment.orpe.tmp");
     }
 
-    bake_level_environment(
+    const bool environment_unavailable = bake_level_environment(
         {level.dir,
          options.output_directory,
          exported.scene,
          options.settings,
          floors,
-         verified_field},
+         verified_field,
+         level.overrides,
+         spatial ? &*spatial : nullptr},
         {options.threads, &workers},
         output
     );
 
-    if (probe_input_hash(level.dir) != options.source_snapshot) {
+    if (probe_input_hash(level.dir, level.overrides) != options.source_snapshot
+        || structure_hints_hash(level.dir) != structures.source_sha256) {
         throw std::runtime_error(
             "source level changed during the bake; no manifest was registered"
         );
     }
+    return {jobs.size() - 1, environment_unavailable};
 }
 
 }  // namespace openrac::lighting

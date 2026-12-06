@@ -26,11 +26,12 @@
 #include <unistd.h>
 
 #include <sys/mman.h>
+#if defined(OPENRAC_IOS)
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#endif
 #if defined(__ANDROID__)
 #include <sys/syscall.h>
-#endif
-#if defined(__APPLE__)
-#include <mach/mach.h>
 #endif
 #endif
 
@@ -47,6 +48,7 @@ constexpr std::uint64_t kReservation = 0x100000000ull;  // 4 GB: every gaddr
 struct Region {
     gaddr address;
     std::uint32_t size;
+    bool saved = true;  // in a snapshot, and cleared with the rest
 };
 
 // Everything but main RAM and its aliases, which are mapped separately.
@@ -56,6 +58,8 @@ constexpr Region kPlainRegions[] = {
     {GUEST_GS_REGS, GUEST_GS_REGS_SIZE},
     {GUEST_SCRATCHPAD, GUEST_SCRATCHPAD_SIZE},
     {GUEST_PORT, GUEST_PORT_SIZE},
+    {GUEST_PORT_LOW, GUEST_PORT_LOW_SIZE},
+    {GUEST_PORT_WORLDS, GUEST_PORT_WORLDS_SIZE, false},
 };
 
 constexpr gaddr kRamViews[] = {GUEST_RAM, GUEST_RAM_UNCACHED, GUEST_RAM_UNCACHED_ACCEL};
@@ -191,14 +195,13 @@ void Memory::map_all() {
 
 namespace {
 
+#if !defined(OPENRAC_IOS)
 int ram_object() {
 #if defined(__ANDROID__) && __ANDROID_API__ < 30
     // bionic declares memfd_create from API 30; the kernel call is older (Linux 3.17).
     return static_cast<int>(syscall(__NR_memfd_create, "openrac-ram", 0));
 #elif defined(__linux__)
     return memfd_create("openrac-ram", 0);
-#elif defined(OPENRAC_IOS)
-    return -1;  // no POSIX shared memory in an app's sandbox: remap_views, below
 #else
     char name[64];
     std::snprintf(name, sizeof name, "/openrac-ram-%d", static_cast<int>(getpid()));
@@ -210,54 +213,14 @@ int ram_object() {
 #endif
 }
 
+#endif
+
 bool map_fixed(std::uint8_t* at, std::size_t size, int fd) {
     const int flags =
         fd >= 0 ? (MAP_SHARED | MAP_FIXED) : (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED);
     void* p = mmap(at, size, PROT_READ | PROT_WRITE, flags, fd, 0);
     return p == at;
 }
-
-#if defined(__APPLE__)
-// iOS's sandbox has no POSIX shared memory for an app: main RAM's other views are the same pages
-// mapped again by the kernel (not copied), over their part of the reservation.
-bool remap_views(std::uint8_t* base, std::size_t size) {
-    if (!map_fixed(base + GUEST_RAM, size, -1)) {
-        return false;
-    }
-    for (gaddr view : kRamViews) {
-        if (view == GUEST_RAM) {
-            continue;
-        }
-        // vm_remap: iOS's SDK has no mach_vm.h, and on a 64-bit system the two are the same call.
-        vm_address_t target = reinterpret_cast<vm_address_t>(base + view);
-        vm_prot_t current = VM_PROT_NONE;
-        vm_prot_t maximum = VM_PROT_NONE;
-        const kern_return_t r = vm_remap(
-            mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-            reinterpret_cast<vm_address_t>(base + GUEST_RAM), FALSE, &current, &maximum,
-            VM_INHERIT_NONE
-        );
-        if (r != KERN_SUCCESS || target != reinterpret_cast<vm_address_t>(base + view)) {
-            // The views made so far go back to reserved addresses: RAM is mapped again apart
-            // (map_all), and they would show the pages left behind.
-            for (gaddr made : kRamViews) {
-                if (made != GUEST_RAM) {
-                    mmap(
-                        base + made,
-                        size,
-                        PROT_NONE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
-                        -1,
-                        0
-                    );
-                }
-            }
-            return false;
-        }
-    }
-    return true;
-}
-#endif
 
 }  // namespace
 
@@ -270,6 +233,42 @@ void Memory::map_all() {
     base_ = static_cast<std::uint8_t*>(reserved);
 
     aliases_ = false;
+#if defined(OPENRAC_IOS)
+    // iOS's sandbox has no POSIX shared-memory namespace. Remap the same anonymous pages
+    // into the console's cached/uncached views without creating a file or copying its RAM.
+    if (!map_fixed(base_ + GUEST_RAM, ram_size_, -1)) {
+        log::fatal("could not map game RAM");
+    }
+
+    aliases_ = true;
+
+    for (gaddr view : kRamViews) {
+        if (view == GUEST_RAM) {
+            continue;
+        }
+
+        vm_address_t destination = reinterpret_cast<vm_address_t>(base_ + view);
+        vm_prot_t current = VM_PROT_NONE;
+        vm_prot_t maximum = VM_PROT_NONE;
+        const kern_return_t result = vm_remap(
+            mach_task_self(),
+            &destination,
+            ram_size_,
+            0,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            mach_task_self(),
+            reinterpret_cast<vm_address_t>(base_ + GUEST_RAM),
+            false,
+            &current,
+            &maximum,
+            VM_INHERIT_NONE
+        );
+
+        if (result != KERN_SUCCESS) {
+            log::fatalf("could not alias game RAM: {}", result);
+        }
+    }
+#else
     int fd = ram_object();
     if (fd >= 0 && ftruncate(fd, ram_size_) == 0) {
         aliases_ = true;
@@ -283,17 +282,13 @@ void Memory::map_all() {
     if (fd >= 0) {
         close(fd);
     }
-#if defined(__APPLE__)
-    if (!aliases_) {
-        aliases_ = remap_views(base_, ram_size_);
-    }
-#endif
     if (!aliases_) {
         if (!map_fixed(base_ + GUEST_RAM, ram_size_, -1)) {
             log::fatal("could not map game RAM");
         }
         log::warn("main RAM could not be aliased: uncached RAM addresses are not mapped");
     }
+#endif
     const std::uint32_t page = page_size();
     for (const Region& r : kPlainRegions) {
         if (!map_fixed(base_ + r.address, round_up(r.size, page), -1)) {
@@ -361,7 +356,9 @@ std::span<std::uint8_t> Memory::bytes(gaddr address, std::size_t size) {
 void Memory::clear() {
     std::memset(base_ + GUEST_RAM, 0, ram_size_);
     for (const Region& r : kPlainRegions) {
-        std::memset(base_ + r.address, 0, r.size);
+        if (r.saved) {
+            std::memset(base_ + r.address, 0, r.size);
+        }
     }
     openrac_guest_sp = GUEST_STACK_TOP;
 }
@@ -369,7 +366,7 @@ void Memory::clear() {
 std::size_t Memory::snapshot_size() {
     std::size_t size = openrac_guest_ram_size;
     for (const Region& r : kPlainRegions) {
-        size += r.size;
+        size += r.saved ? r.size : 0;
     }
     return size;
 }
@@ -382,8 +379,10 @@ bool Memory::save_snapshot(std::span<std::uint8_t> out) const {
     std::memcpy(out.data() + at, base_ + GUEST_RAM, ram_size_);
     at += ram_size_;
     for (const Region& r : kPlainRegions) {
-        std::memcpy(out.data() + at, base_ + r.address, r.size);
-        at += r.size;
+        if (r.saved) {
+            std::memcpy(out.data() + at, base_ + r.address, r.size);
+            at += r.size;
+        }
     }
     return true;
 }
@@ -456,8 +455,10 @@ bool Memory::restore_snapshot(
         std::memcpy(base_ + GUEST_RAM, in.data() + at, ram_size_);
         at += ram_size_;
         for (const Region& r : kPlainRegions) {
-            std::memcpy(base_ + r.address, in.data() + at, r.size);
-            at += r.size;
+            if (r.saved) {
+                std::memcpy(base_ + r.address, in.data() + at, r.size);
+                at += r.size;
+            }
         }
         if (!strings_tail.empty()) {
             std::memcpy(base_ + allocations.strings_end, strings_tail.data(), strings_tail.size());

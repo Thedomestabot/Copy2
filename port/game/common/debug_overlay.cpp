@@ -20,7 +20,6 @@
 #include <filesystem>
 #include <format>
 #include <imgui.h>
-#include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 #include <optional>
 #include <string>
@@ -35,14 +34,25 @@
 #include "debug/overlay.h"
 #include "debug/ui_scale.h"
 #include "frontend.h"
+#include "frontend/shortcuts.h"
 #include "mods.h"
 #include "openrac/game_host.h"
-#include "renderer/gl.h"
-#include "renderer/gl_stats.h"
+#include "platform/shortcut_keys.h"
+#include "program/control.h"
+#include "program/file_places.h"
+#include "renderer/frame/colour_transfer.h"
+#include "renderer/gl/gl.h"
+#include "renderer/gl/gl_stats.h"
+#include "renderer/ui/backdrop_blur.h"
 #include "renderer/ui/imgui_gl.h"
 #include "renderer/ui/logo.h"
+#include "renderer/ui/menu_icons.h"
 #include "scene/screenshot.h"
 #include "settings.h"
+
+#if defined(OPENRAC_VULKAN)
+#include "renderer/vulkan/vkgl.h"
+#endif
 
 namespace openrac::frontend::debug_overlay {
 
@@ -71,9 +81,17 @@ void configure() {
     s.configured = true;
     s.developer = env::flag(env::Var::Developer);
     // OPENRAC_MENU=TAB[@TICK]: the menu's tab when it opens, and the tick of the game it opens at
-    // (screenshots, checks of it); without a tick, its key opens it.
+    // (screenshots, checks of it); without a tick, its key opens it. A name none of the port's
+    // tabs has is a mod's tab's title (menu_window.cpp finds it when the menu opens).
     if (const std::optional<std::string_view> v = env::value(env::Var::Menu); v && !v->empty()) {
         const std::string_view tab = v->substr(0, v->find('@'));
+        s.menu_want_mod_tab = tab;
+        std::transform(
+            s.menu_want_mod_tab.begin(),
+            s.menu_want_mod_tab.end(),
+            s.menu_want_mod_tab.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); }
+        );
         for (int t = 0; t < static_cast<int>(menu::Tab::Program); ++t) {
             std::string name = menu::tab_name(static_cast<menu::Tab>(t));
             std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
@@ -81,6 +99,7 @@ void configure() {
             });
             if (name == tab) {
                 s.menu_tab = t;
+                s.menu_want_mod_tab.clear();
             }
         }
         if (const std::size_t at = v->find('@'); at != std::string_view::npos) {
@@ -93,8 +112,8 @@ void configure() {
     // one), "inspect" selects the hero and opens the inspector, "labels" names the mobys in view,
     // "memview" opens the memory viewer.
     if (const std::optional<std::string_view> v = env::value(env::Var::Overlay); v && *v != "0") {
-        s.wanted = true;
         const std::string list(*v);
+        s.wanted = list != "meat-proxy-review";
         const auto has = [&](const char* word) {
             std::size_t at = 0;
             const std::size_t n = std::strlen(word);
@@ -119,6 +138,7 @@ void configure() {
         }
         s.labels = has("labels");
         s.object_viewer.open = s.developer && has("object-viewer");
+        s.meat_proxy_review = s.developer && has("meat-proxy-review");
         set_picker_enabled(has("picker") || s.object_viewer.open);
         s.wireframe = has("wireframe");
         s.memory_viewer = has("memview");
@@ -187,7 +207,7 @@ void configure() {
 // The overlay's scale for the window now (debug/ui_scale.h): 1 on a 1080p desktop, 2 on 4K.
 float window_ui_scale(SDL_Window* window) {
     int height = 0;
-#if !defined(__ANDROID__) && !defined(OPENRAC_IOS)
+#if !defined(__ANDROID__)
     if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window))) {
         height = mode->h;
     }
@@ -196,7 +216,11 @@ float window_ui_scale(SDL_Window* window) {
     constexpr bool desktop = false;
 #endif
     return ui_scale(
-        SDL_GetWindowDisplayScale(window), SDL_GetWindowPixelDensity(window), height, desktop
+        SDL_GetWindowDisplayScale(window),
+        SDL_GetWindowPixelDensity(window),
+        height,
+        desktop,
+        settings::get().menu_size
     );
 }
 
@@ -209,30 +233,35 @@ void launcher_style(ImGuiStyle& style) {
         return v;
     };
     const ui_colors::Colors& u = ui();
+    // Keep developer windows darker and their controls distinct from the surrounding panels.
+    const auto panel = ui_colors::mix(u.panel, u.ink_deep, 0.3f);
+    const auto panel_hi = ui_colors::mix(u.panel_hi, u.ink_deep, 0.35f);
+    const auto control = ui_colors::mix(u.control_card, u.text, 0.07f);
+    const auto control_hi = ui_colors::mix(u.control_card_hi, u.text, 0.12f);
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_Text] = c(u.text);
     colors[ImGuiCol_TextDisabled] = c(u.dim);
-    colors[ImGuiCol_WindowBg] = c(u.panel, 0.94f);
+    colors[ImGuiCol_WindowBg] = c(panel, 0.98f);
     colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    colors[ImGuiCol_PopupBg] = c(u.panel, 0.98f);
+    colors[ImGuiCol_PopupBg] = c(panel, 0.99f);
     colors[ImGuiCol_Border] = c(u.line);
-    colors[ImGuiCol_FrameBg] = c(u.ink_deep);
-    colors[ImGuiCol_FrameBgHovered] = c(ui_colors::mix(u.ink_deep, u.amber, 0.12f));
-    colors[ImGuiCol_FrameBgActive] = c(ui_colors::mix(u.ink_deep, u.amber, 0.22f));
+    colors[ImGuiCol_FrameBg] = c(control);
+    colors[ImGuiCol_FrameBgHovered] = c(control_hi);
+    colors[ImGuiCol_FrameBgActive] = c(ui_colors::mix(u.panel, u.amber, 0.18f));
     colors[ImGuiCol_TitleBg] = c(u.ink_deep);
-    colors[ImGuiCol_TitleBgActive] = c(u.panel_hi);
+    colors[ImGuiCol_TitleBgActive] = c(panel_hi);
     colors[ImGuiCol_TitleBgCollapsed] = c(u.ink_deep, 0.8f);
-    colors[ImGuiCol_MenuBarBg] = c(u.panel_hi);
+    colors[ImGuiCol_MenuBarBg] = c(panel_hi);
     colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
     colors[ImGuiCol_ScrollbarGrab] = c(u.line_strong);
     colors[ImGuiCol_ScrollbarGrabHovered] = c(u.dim);
     colors[ImGuiCol_ScrollbarGrabActive] = c(u.soft);
     colors[ImGuiCol_CheckMark] = c(u.amber);
-    colors[ImGuiCol_SliderGrab] = c(u.brand);
-    colors[ImGuiCol_SliderGrabActive] = c(u.amber);
-    colors[ImGuiCol_Button] = c(u.panel_hi);
-    colors[ImGuiCol_ButtonHovered] = c(ui_colors::mix(u.panel_hi, u.amber, 0.22f));
-    colors[ImGuiCol_ButtonActive] = c(ui_colors::mix(u.panel_hi, u.amber, 0.38f));
+    colors[ImGuiCol_SliderGrab] = c(u.amber);
+    colors[ImGuiCol_SliderGrabActive] = c(u.gold);
+    colors[ImGuiCol_Button] = c(ui_colors::mix(u.control_card, u.text, 0.1f));
+    colors[ImGuiCol_ButtonHovered] = c(control_hi);
+    colors[ImGuiCol_ButtonActive] = c(ui_colors::mix(control, u.amber, 0.3f));
     colors[ImGuiCol_Header] = c(ui_colors::mix(u.panel_hi, u.amber, 0.14f));
     colors[ImGuiCol_HeaderHovered] = c(ui_colors::mix(u.panel_hi, u.amber, 0.26f));
     colors[ImGuiCol_HeaderActive] = c(ui_colors::mix(u.panel_hi, u.amber, 0.38f));
@@ -242,17 +271,17 @@ void launcher_style(ImGuiStyle& style) {
     colors[ImGuiCol_ResizeGrip] = c(u.line);
     colors[ImGuiCol_ResizeGripHovered] = c(u.amber, 0.6f);
     colors[ImGuiCol_ResizeGripActive] = c(u.amber);
-    colors[ImGuiCol_Tab] = c(u.ink_deep);
+    colors[ImGuiCol_Tab] = c(control);
     colors[ImGuiCol_TabHovered] = c(ui_colors::mix(u.panel_hi, u.amber, 0.26f));
-    colors[ImGuiCol_TabSelected] = c(u.panel_hi);
-    colors[ImGuiCol_TabSelectedOverline] = c(u.amber);
-    colors[ImGuiCol_TabDimmed] = c(u.ink_deep);
-    colors[ImGuiCol_TabDimmedSelected] = c(u.panel_hi);
+    colors[ImGuiCol_TabSelected] = c(ui_colors::mix(u.panel, u.amber, 0.15f));
+    colors[ImGuiCol_TabSelectedOverline] = c(u.amber, 0.0f);
+    colors[ImGuiCol_TabDimmed] = c(control);
+    colors[ImGuiCol_TabDimmedSelected] = c(ui_colors::mix(u.panel, u.amber, 0.10f));
     colors[ImGuiCol_PlotLines] = c(u.soft);
     colors[ImGuiCol_PlotLinesHovered] = c(u.amber);
     colors[ImGuiCol_PlotHistogram] = c(u.brand);
     colors[ImGuiCol_PlotHistogramHovered] = c(u.amber);
-    colors[ImGuiCol_TableHeaderBg] = c(u.panel_hi);
+    colors[ImGuiCol_TableHeaderBg] = c(panel_hi);
     colors[ImGuiCol_TableBorderStrong] = c(u.line_strong);
     colors[ImGuiCol_TableBorderLight] = c(u.line);
     colors[ImGuiCol_TableRowBgAlt] = c(u.text, 0.03f);
@@ -271,15 +300,20 @@ void style_and_font() {
     style = ImGuiStyle();
     ImGui::StyleColorsDark();
     launcher_style(style);
+    // The launcher's corners: 12 px for windows and panels, 6 px for frames, tabs and grabs. No
+    // borders: a fill sets each apart (the site's STYLE.md).
     style.WindowRounding = 12.0f;
-    style.ChildRounding = 8.0f;
-    style.PopupRounding = 8.0f;
+    style.ChildRounding = 12.0f;
+    style.PopupRounding = 12.0f;
     style.FrameRounding = 6.0f;
     style.GrabRounding = 6.0f;
-    style.ScrollbarRounding = 8.0f;
+    style.ScrollbarRounding = 6.0f;
     style.TabRounding = 6.0f;
-    style.WindowBorderSize = 1.0f;
-    style.PopupBorderSize = 1.0f;
+    style.WindowBorderSize = 0.0f;
+    style.ChildBorderSize = 0.0f;
+    style.PopupBorderSize = 0.0f;
+    style.FrameBorderSize = 0.0f;
+    style.TabBorderSize = 0.0f;
     style.WindowPadding = ImVec2(12.0f, 10.0f);
     style.FramePadding = ImVec2(8.0f, 4.0f);
     style.ItemSpacing = ImVec2(8.0f, 5.0f);
@@ -426,9 +460,6 @@ bool initialise(SDL_Window* window) {
     if (s.initialised) {
         return true;
     }
-    // ImGui's OpenGL backend loads the system's GL; a window drawn with Vulkan has none, and has the
-    // renderer's GL instead (imgui_gl.h).
-    s.gl_subset = SDL_GL_GetCurrentContext() == nullptr;
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -438,19 +469,24 @@ bool initialise(SDL_Window* window) {
     style_and_font();
     add_logo();
     std::string error;
-    const bool started =
-        s.gl_subset ? ImGui_ImplSDL3_InitForOther(window) && renderer::ui::imgui_gl::init(error)
-                    : ImGui_ImplSDL3_InitForOpenGL(window, SDL_GL_GetCurrentContext())
-                          && ImGui_ImplOpenGL3_Init(
-                              openrac::gl::is_es() ? "#version 300 es" : "#version 410 core"
-                          );
+    bool started = false;
+    const SDL_GLContext context = SDL_GL_GetCurrentContext();
+    const bool platform_ready = context ? ImGui_ImplSDL3_InitForOpenGL(window, context)
+                                        : ImGui_ImplSDL3_InitForOther(window);
+    // All backends use the same renderer-owned graph passes for ImGui draw data.
+    if (platform_ready) {
+        run_graphics([&] { started = renderer::ui::imgui_gl::init(error); });
+    }
     // The controllers reach ImGui through feed_gamepads, not the backend.
-    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
     if (!started) {
         log::warn("debug overlay: Dear ImGui could not start{}", error.empty() ? "" : ": " + error);
+        if (platform_ready) {
+            ImGui_ImplSDL3_Shutdown();
+        }
         ImGui::DestroyContext();
         return false;
     }
+    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
     s.initialised = true;
     return true;
 }
@@ -466,35 +502,45 @@ void follow_scale(SDL_Window* window) {
     s.ui_scale = scale;
     style_and_font();
     add_logo();
-    if (s.gl_subset) {
-        renderer::ui::imgui_gl::reload_font();
-    } else {
-        ImGui_ImplOpenGL3_DestroyFontsTexture();
-        ImGui_ImplOpenGL3_CreateFontsTexture();
-    }
+    run_graphics([] { renderer::ui::imgui_gl::reload_font(); });
 }
 
 // ---- The panel ----
 
 void panel(const Shown& shown) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 10.0f, viewport->WorkPos.y + 10.0f), ImGuiCond_Always);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(viewport->WorkSize.x - 20.0f, viewport->WorkSize.y - 20.0f));
+    ImGui::SetNextWindowPos(
+        ImVec2(viewport->WorkPos.x + 10.0f, viewport->WorkPos.y + 10.0f), ImGuiCond_Always
+    );
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(0.0f, 0.0f), ImVec2(viewport->WorkSize.x - 20.0f, viewport->WorkSize.y - 20.0f)
+    );
     ImGui::SetNextWindowBgAlpha(0.82f);
     // On a touch screen it has no keys to name, and a gamepad moves through it while the game is
     // paused (draw); a finger scrolls it.
     const bool keys = !drawer_possible();
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize
-                                   | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
-                                   | (keys ? ImGuiWindowFlags_NoNav : ImGuiWindowFlags_None);
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize
+        | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
+        | (keys ? ImGuiWindowFlags_NoNav : ImGuiWindowFlags_None);
     if (ImGui::Begin("OpenRAC debug", nullptr, flags)) {
         if (!keys) {
             drag_scroll(s.panel_scroll);
         }
         const Averages a = averages();
         const std::string where = openrac_game_level_name(s.level);
-        text_coloured(kYellow, "OpenRAC {}  {}  tick {}  {:.0f} tps  {:.0f} fps", s.game, where, s.tick, a.tps, a.fps);
-        if (ImGui::Button(keys ? (s.paused ? "resume (F5)" : "pause (F5)") : (s.paused ? "resume" : "pause"))) {
+        text_coloured(
+            kYellow,
+            "OpenRAC {}  {}  tick {}  {:.0f} tps  {:.0f} fps",
+            s.game,
+            where,
+            s.tick,
+            a.tps,
+            a.fps
+        );
+        if (ImGui::Button(
+                keys ? (s.paused ? "resume (F5)" : "pause (F5)") : (s.paused ? "resume" : "pause")
+            )) {
             s.paused = !s.paused;
             s.held_frames = 0;
         }
@@ -515,14 +561,16 @@ void panel(const Shown& shown) {
             text_coloured(kRed, "PAUSED");
         }
         if (ImGui::Button(keys ? "screenshot (F12)" : "screenshot")) {
-            s.shot_path = shot_name(s.tick);
+            s.shot_tick = s.tick;
         }
         ImGui::SameLine();
         bool dumping = stats::dumping();
         if (ImGui::Checkbox("dump frames", &dumping)) {
             if (dumping) {
                 std::string error;
-                s.message = stats::open_dump(s.dump_path, error) ? "frames are written to " + s.dump_path : error;
+                s.message = stats::open_dump(s.dump_path, error)
+                                ? "frames are written to " + s.dump_path
+                                : error;
             } else {
                 stats::close_dump();
                 s.message = "frame dump closed";
@@ -554,40 +602,64 @@ void panel(const Shown& shown) {
             mobys_section();
         }
         if (header(kGame, "Game")) {
-            game_section();
+            game_section(shown);
         }
         if (header(kShaders, "Shaders")) {
             shaders_section();
         }
         if (keys) {
-            text_coloured(kDim, "F3 hide  F5 pause  F6 step  F7/F8 slower/faster  F12 screenshot");
+            using shortcuts::label;
+            using SId = shortcuts::Id;
+            text_coloured(
+                kDim,
+                "{} hide  {} pause  {} step  {}/{} slower/faster  {} screenshot",
+                label(SId::StatsPanel),
+                label(SId::Pause),
+                label(SId::StepTick),
+                label(SId::Slower),
+                label(SId::Faster),
+                label(SId::Screenshot)
+            );
         }
     }
     ImGui::End();
 }
 
-// The window as it is now, overlay included, to a PNG (the back buffer, before the swap). False
-// when it could not be written.
-bool write_window(const std::string& path, int width, int height) {
-    using namespace openrac::gl;
-    if (width <= 0 || height <= 0) {
-        return false;
-    }
+// A screenshot's file: in OpenRAC's screenshots folder (program/file_places.h), which the menu's
+// Files tab opens.
+std::string shot_name(std::uint64_t tick, bool enhanced) {
+    const std::string name =
+        std::format("openrac_window_{}{}.png", tick, enhanced ? "_enhanced" : "");
+    const std::u8string path = (program::screenshots_dir() / name).u8string();
+    return std::string(path.begin(), path.end());
+}
+
+// The window as it is now, overlay included (the back buffer, before the swap), top row first.
+std::vector<std::uint8_t> read_window(int width, int height) {
     std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * 4);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    run_graphics([&] { renderer::read_colour(0, width, height, pixels); });
     // OpenGL's first row is the bottom one.
     std::vector<std::uint8_t> flipped(pixels.size());
     const std::size_t stride = static_cast<std::size_t>(width) * 4;
     for (int y = 0; y < height; ++y) {
-        std::memcpy(flipped.data() + static_cast<std::size_t>(y) * stride,
-                    pixels.data() + static_cast<std::size_t>(height - 1 - y) * stride, stride);
+        std::memcpy(
+            flipped.data() + static_cast<std::size_t>(y) * stride,
+            pixels.data() + static_cast<std::size_t>(height - 1 - y) * stride,
+            stride
+        );
     }
     for (std::size_t i = 3; i < flipped.size(); i += 4) {
         flipped[i] = 0xFF;
     }
-    if (scene::write_png(path, width, height, flipped)) {
+    return flipped;
+}
+
+// The window to a PNG. False when it could not be written.
+bool write_window(const std::string& path, int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (scene::write_png(path, width, height, read_window(width, height))) {
         s.message = "window written to " + path;
         log::info("{}", s.message);
         return true;
@@ -602,26 +674,6 @@ bool write_window(const std::string& path, int width, int height) {
 void set_visible(bool on) {
     s.visible = on;
     stats::set_enabled(stats::Client::Overlay, on);
-}
-
-// A screenshot's file: in the working folder; on Android, whose apps run in "/" (not writable),
-// in the app's own files (HOME, which the launcher sets).
-std::string shot_name(std::uint64_t tick) {
-    const std::string name = std::format("openrac_window_{}.png", tick);
-#if defined(__ANDROID__) || defined(OPENRAC_IOS)
-    if (const std::optional<std::string> home = env::system_variable("HOME");
-        home && !home->empty()) {
-        std::error_code ignored;
-#if defined(OPENRAC_IOS)
-        const std::filesystem::path dir = std::filesystem::path(*home) / "Documents" / "screenshots";
-#else
-        const std::filesystem::path dir = std::filesystem::path(*home) / "screenshots";
-#endif
-        std::filesystem::create_directories(dir, ignored);
-        return (dir / name).string();
-    }
-#endif
-    return name;
 }
 
 void request() {
@@ -664,16 +716,17 @@ void toggle_drawer() {
 }
 
 bool visible() {
-    return s.visible || s.enhanced_settings;
+    return s.visible || s.enhanced_settings || s.meat_proxy_review || s.material_settings;
 }
 
 bool wants_cursor() {
-    return s.menu_open || s.menu_at > 0.0f || s.visible || s.enhanced_settings
-           || s.object_viewer.open || picker_enabled() || s.touch_editing;
+    return s.menu_open || s.menu_at > 0.0f || visible() || s.object_viewer.open || picker_enabled()
+           || s.touch_editing;
 }
 
 bool event(const SDL_Event& e) {
     configure();
+    release_scripted_pointer(e);
     // A press awaited for a binding (the Controls tab): the controllers' presses are the
     // capture's, not the menu's. The keyboard does nothing either (no menu key, no Enter on
     // another row, no Android Back, which a controller's B may be), but Esc gives the capture up. Key releases still reach the menu, so a key
@@ -715,6 +768,24 @@ bool event(const SDL_Event& e) {
                 s.menu_button_capture = false;
                 return true;
             }
+        }
+        // The Keyboard and mouse panel waits for a key's new key, button or wheel.
+        if (keyboard_mouse_capture_event(e)) {
+            return true;
+        }
+        if (s.shortcut_capture >= 0 && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+            // A modifier alone waits for the key it goes with.
+            if (platform::shortcut_modifier(e.key.scancode)) {
+                return true;
+            }
+            const auto id = static_cast<shortcuts::Id>(s.shortcut_capture);
+            s.shortcut_capture = -1;
+            if (e.key.scancode == SDL_SCANCODE_DELETE || e.key.scancode == SDL_SCANCODE_BACKSPACE) {
+                shortcuts::set(id, {});
+            } else if (e.key.scancode != SDL_SCANCODE_ESCAPE) {
+                shortcuts::set(id, {platform::shortcut_of(e.key)});
+            }
+            return true;
         }
         if (s.menu_key_capture && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
             s.menu_key_capture = false;
@@ -798,35 +869,58 @@ bool event(const SDL_Event& e) {
         return true;
     }
     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
-        if (e.key.key == SDLK_F3 && (e.key.mod & SDL_KMOD_CTRL) != 0) {
-            toggle_capture(false);
+        using shortcuts::hit;
+        using SId = shortcuts::Id;
+        if (hit(SId::RecordDiagnostics, e.key)) {
+            if (!option_off(menu::Id::RecordGameplay)) {
+                toggle_capture(false);
+            }
             return true;
         }
-        if (e.key.key == SDLK_F3) {
+        if (hit(SId::StatsPanel, e.key)) {
+            if (option_off(menu::Id::DebugOverlay)) {
+                return true;
+            }
             set_visible(!s.visible);
             s.wanted = false;
             return true;
         }
         // Pause, step, speed and the screenshot are their own: they work with the panel hidden,
-        // and say so in the picture (status_badge).
-        switch (e.key.key) {
-            case SDLK_F5:
+        // and say so in the picture (status_badge). Their keys are the player's (Controls,
+        // Shortcuts).
+        if (hit(SId::Pause, e.key)) {
+            if (!option_off(menu::Id::KeepPaused)) {
                 s.paused = !s.paused;
                 s.held_frames = 0;
-                return true;
-            case SDLK_F6:
+            }
+            return true;
+        }
+        if (hit(SId::StepTick, e.key)) {
+            if (!option_off(menu::Id::StepTick)) {
                 s.paused = true;
                 s.step = true;
-                return true;
-            case SDLK_F7:
+            }
+            return true;
+        }
+        if (hit(SId::Slower, e.key)) {
+            if (!option_off(menu::Id::Speed)) {
                 s.stretch = std::min(s.stretch * 2.0, 16.0);
-                return true;
-            case SDLK_F8:
+            }
+            return true;
+        }
+        if (hit(SId::Faster, e.key)) {
+            if (!option_off(menu::Id::Speed)) {
                 s.stretch = std::max(s.stretch / 2.0, 1.0);
-                return true;
-            case SDLK_F12:
-                s.shot_path = shot_name(s.tick);
-                return true;
+            }
+            return true;
+        }
+        if (hit(SId::Screenshot, e.key)) {
+            if (!option_off(menu::Id::Screenshot)) {
+                s.shot_tick = s.tick;
+            }
+            return true;
+        }
+        switch (e.key.key) {
             // The menu, open at its Controls tab (debug/menu_controls.cpp).
             case SDLK_F13:
                 if (menu_window_possible()) {
@@ -838,9 +932,7 @@ bool event(const SDL_Event& e) {
                 break;
         }
     }
-    if (!(s.visible || s.enhanced_settings || s.object_viewer.open || picker_enabled()
-          || s.menu_open)
-        || !s.initialised) {
+    if (!(visible() || s.object_viewer.open || picker_enabled() || s.menu_open) || !s.initialised) {
         return false;
     }
     ImGui_ImplSDL3_ProcessEvent(&e);
@@ -868,7 +960,8 @@ bool event(const SDL_Event& e) {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
         case SDL_EVENT_TEXT_INPUT:
-            return io.WantTextInput || (s.object_viewer.open && io.WantCaptureKeyboard);
+            return io.WantTextInput
+                   || ((s.object_viewer.open || s.meat_proxy_review) && io.WantCaptureKeyboard);
         default:
             return false;
     }
@@ -893,7 +986,8 @@ void tick(const Tick& t) {
         s.reload_at = -1;
         std::string message;
         const int done = renderer::gl_stats::reload_all(shader_root(), message);
-        s.message = std::format("{} programs reloaded{}", done, message.empty() ? "" : "\n" + message);
+        s.message =
+            std::format("{} programs reloaded{}", done, message.empty() ? "" : "\n" + message);
         log::info("debug overlay: {}", s.message);
     }
     stats::gauge("mobys", t.state != nullptr ? static_cast<double>(t.state->mobys.size()) : 0.0);
@@ -935,7 +1029,9 @@ void begin(bool first, bool held, float alpha, std::uint64_t tick_number) {
         stats::set_frame(tick_number, alpha);
         stats::lap("scene");
     } else {
-        stats::begin_frame(held ? stats::FrameKind::Held : stats::FrameKind::Between, tick_number, alpha);
+        stats::begin_frame(
+            held ? stats::FrameKind::Held : stats::FrameKind::Between, tick_number, alpha
+        );
     }
 }
 
@@ -965,7 +1061,7 @@ void before_render(renderer::Renderer* renderer, std::uint64_t frame) {
 void draw(const Shown& shown) {
     using namespace openrac::gl;
     if (s.wireframe_set) {
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        run_graphics([] { glPolygonMode(GL_FRONT_AND_BACK, GL_FILL); });
         s.wireframe_set = false;
     }
     stats::lap("present");
@@ -973,8 +1069,8 @@ void draw(const Shown& shown) {
     const bool badge = s.paused || s.stretch != 1.0 || notifications_pending() || capture_busy()
                        || !mods::play_notice().empty();
     const bool menu_out = s.menu_open || s.menu_at > 0.0f || s.shot_when_shut || s.touch_editing;
-    if (!(s.visible || s.enhanced_settings || picker_enabled() || badge || menu_out
-          || !s.shot_path.empty())
+    const bool control_shot_wanted = !program::control::take_shot().empty();
+    if (!(visible() || picker_enabled() || badge || menu_out || s.shot_tick || control_shot_wanted)
         || shown.window == nullptr || !initialise(shown.window)) {
         s.drew_last_frame = false;
         return;
@@ -982,14 +1078,17 @@ void draw(const Shown& shown) {
     const stats::Scope scope("overlay");
     capture_frame(shown);
     // The processor's load, each half second.
-    if (const stats::Frame* f = stats::history(0); s.visible && f != nullptr && f->start_s - s.cpu_wall >= 0.5) {
+    if (const stats::Frame* f = stats::history(0);
+        s.visible && f != nullptr && f->start_s - s.cpu_wall >= 0.5) {
         const double seconds = stats::process_cpu_seconds();
         s.cpu_load = s.cpu_wall > 0.0 ? (seconds - s.cpu_seconds) / (f->start_s - s.cpu_wall) : 0.0;
         s.cpu_seconds = seconds;
         s.cpu_wall = f->start_s;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, shown.window_width, shown.window_height);
+    run_graphics([&] {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, shown.window_width, shown.window_height);
+    });
     {
         // A gamepad and the keyboard move through the menu's rows while it is open (and on a
         // touch screen through the panel while the game stands still under it); they are the
@@ -1005,9 +1104,6 @@ void draw(const Shown& shown) {
                                         : io.ConfigFlags | ImGuiConfigFlags_NoMouseCursorChange;
     }
     follow_scale(shown.window);
-    if (!s.gl_subset) {
-        ImGui_ImplOpenGL3_NewFrame();
-    }
     ImGui_ImplSDL3_NewFrame();
     // After frames it skipped, ImGui's clock holds the whole gap: a menu opening then would end
     // in one frame. It starts again from one frame's time.
@@ -1018,8 +1114,9 @@ void draw(const Shown& shown) {
     feed_gamepads();
     refresh_scripted_pointer();
     ImGui::NewFrame();
-    enhanced_settings_window();
-    material_settings_window();
+    enhanced_settings_window(shown);
+    meat_proxy_review_window(shown);
+    material_settings_window(shown);
     controls_frame();
     if (s.visible) {
         panel(shown);
@@ -1039,39 +1136,79 @@ void draw(const Shown& shown) {
     picker_overlay(shown);
     object_viewer_window(shown);
     status_notifications();
-    draw_notifications();
-    ImGui::Render();
-    if (s.gl_subset) {
-        renderer::ui::imgui_gl::render(ImGui::GetDrawData());
-    } else {
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    }
-    renderer::gl_stats::reset_binds();
 
+    std::string scripted_shot;
     const stats::Frame* last = stats::history(0);
     const bool tick_frame = last == nullptr || last->kind != stats::FrameKind::Between;
-    if (s.shot_every > 0 && tick_frame && s.tick % s.shot_every == 0 && s.tick >= s.shot_from && s.shots < 10000) {
+    if (s.shot_every > 0 && tick_frame && s.tick % s.shot_every == 0 && s.tick >= s.shot_from
+        && s.shots < 10000) {
         // Once a tick; and once more while paused, a few pictures in ("_held").
         static std::uint64_t written = ~0ull;
         static int held = 0;
         held = s.paused ? held + 1 : 0;
         if (written != s.tick || held == 5) {
             written = s.tick;
-            write_window(std::format("{}{}{}.png", s.shot_prefix, s.tick, held == 5 ? "_held" : ""), shown.window_width,
-                         shown.window_height);
+            scripted_shot = std::format(
+                "{}{}{}{}.png",
+                s.shot_prefix,
+                s.tick,
+                held == 5 ? "_held" : "",
+                shown.enhanced_graphics ? "_enhanced" : ""
+            );
             s.shots++;
         }
     }
-    if (!s.shot_path.empty()) {
-        const bool saved = write_window(s.shot_path, shown.window_width, shown.window_height);
+    // --control's picture (program/control.h): the window as the player sees it, subtitles and
+    // the mods' drawing included, once.
+    bool control_shot = false;
+    if (scripted_shot.empty() && tick_frame) {
+        scripted_shot = program::control::take_shot();
+        control_shot = !scripted_shot.empty();
+    }
+    if (!s.shot_tick && scripted_shot.empty()) {
+        draw_notifications();
+    }
+    ImGui::Render();
+    run_graphics([] {
+#if defined(OPENRAC_VULKAN)
+        // The panel needs no depth. With the default depth image, Adreno broke it at 2x MSAA.
+        if (gl::is_vulkan()) {
+            vkgl::default_framebuffer_depth(false);
+        }
+#endif
+        renderer::ui::imgui_gl::render(ImGui::GetDrawData());
+#if defined(OPENRAC_VULKAN)
+        if (gl::is_vulkan()) {
+            vkgl::default_framebuffer_depth(true);
+        }
+#endif
+        renderer::gl_stats::reset_binds();
+    });
+
+    if (!scripted_shot.empty()) {
+        s.message = "window written to " + scripted_shot;
+        scene::write_png_later(
+            scripted_shot,
+            shown.window_width,
+            shown.window_height,
+            read_window(shown.window_width, shown.window_height),
+            s.message
+        );
+        if (control_shot) {
+            program::control::shot_taken(shown.window_width > 0 && shown.window_height > 0);
+        }
+    }
+    if (s.shot_tick) {
+        const std::string path = shot_name(*s.shot_tick, shown.enhanced_graphics);
+        const bool saved = write_window(path, shown.window_width, shown.window_height);
         notify({
             .title = saved ? "Screenshot saved" : "The screenshot could not be saved",
-            .text = s.shot_path,
-            .folder = saved ? s.shot_path : std::string(),
+            .text = saved ? path.substr(path.find_last_of("/\\") + 1) : path,
+            .where = saved ? program::kFilesHint : std::string(),
             .tone = saved ? Tone::Done : Tone::Error,
             .seconds = saved ? 3.0 : 8.0,
         });
-        s.shot_path.clear();
+        s.shot_tick.reset();
     }
 }
 
@@ -1107,12 +1244,11 @@ bool take_settings_changed() {
 
 void release() {
     release_object_viewer();
+    renderer::ui::backdrop_blur::release();
+    release_material_preview();
+    renderer::ui::menu_icons::release();
     if (s.initialised) {
-        if (s.gl_subset) {
-            renderer::ui::imgui_gl::shutdown();
-        } else {
-            ImGui_ImplOpenGL3_Shutdown();
-        }
+        renderer::ui::imgui_gl::shutdown();
         ImGui_ImplSDL3_Shutdown();
         ImGui::DestroyContext();
         s.initialised = false;

@@ -19,11 +19,55 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The mod interface this launcher's port has: `OPENRAC_MOD_API_MAJOR` and `_MINOR` of
-/// `sdk/include/openrac/openrac_mod.h`. Change them with it.
-pub const API_MAJOR: u32 = 1;
-pub const API_MINOR: u32 = 14;
+/// `sdk/include/openrac/openrac_mod.h`, read from it when the launcher is built.
+pub const API_MAJOR: u32 = header_define(b"OPENRAC_MOD_API_MAJOR");
+pub const API_MINOR: u32 = header_define(b"OPENRAC_MOD_API_MINOR");
 /// The interface a script mod needs at least: 1.1, the first with scripts (MODS.md, section 11).
 pub const SCRIPT_API_MINOR: u32 = 1;
+
+/// OpenRAC Editor's mod that plays a map's cutscenes and behaviours: built into Ratchet & Clank now.
+const EDITOR_RUNTIME: &str = "editor-runtime";
+const MOD_HEADER: &[u8] = include_bytes!("../../../sdk/include/openrac/openrac_mod.h");
+
+/// The number of the header's line `#define <name> <number>`; a build error when there is none.
+const fn header_define(name: &[u8]) -> u32 {
+    let text = MOD_HEADER;
+    let mut i = 0;
+    while i < text.len() {
+        // At a line's start: "#define ", the name, a space, then digits.
+        if i == 0 || text[i - 1] == b'\n' {
+            let mut j = i;
+            let mut ok = true;
+            let prefix = b"#define ";
+            let mut k = 0;
+            while ok && k < prefix.len() {
+                ok = j < text.len() && text[j] == prefix[k];
+                j += 1;
+                k += 1;
+            }
+            k = 0;
+            while ok && k < name.len() {
+                ok = j < text.len() && text[j] == name[k];
+                j += 1;
+                k += 1;
+            }
+            if ok && j < text.len() && text[j] == b' ' {
+                j += 1;
+                let mut value = 0u32;
+                let start = j;
+                while j < text.len() && text[j].is_ascii_digit() {
+                    value = value * 10 + (text[j] - b'0') as u32;
+                    j += 1;
+                }
+                if j > start {
+                    return value;
+                }
+            }
+        }
+        i += 1;
+    }
+    panic!("openrac_mod.h has no such #define")
+}
 
 /// The names a keybind setting's binds take (interface 1.2): `sdk/include/openrac/keys.h`'s table,
 /// keys by position as the web's `KeyboardEvent.code` names them, then the mouse's buttons and the
@@ -157,12 +201,27 @@ pub struct SettingSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub multiplayer: Option<String>,
+    /// The games it is for, of the mod's (a mod for several games, docs/port/MODS.md section 3):
+    /// shown for those only, and the port gives it its default in the others. Empty: every game.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub games: Vec<String>,
+    /// The heading it is shown under, here and in the port's menu alike: a section's settings
+    /// together, the sections in the order each first appears. Empty: by its group.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[ts(as = "Option<String>", optional)]
+    pub section: String,
 }
 
 impl SettingSpec {
     /// A keybind's most binds.
     pub fn most_binds(&self) -> usize {
         self.binds.unwrap_or(2) as usize
+    }
+
+    /// Whether it is for `game` (its `games` empty or naming it).
+    pub fn for_game(&self, game: &str) -> bool {
+        self.games.is_empty() || self.games.iter().any(|g| g == game)
     }
 }
 
@@ -225,6 +284,11 @@ pub struct Manifest {
     pub games: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub plugin: BTreeMap<String, String>,
+    #[serde(default)]
+    vulkan_device: Value,
+    // An explicit null is invalid, so keep it distinct from an absent declaration.
+    #[serde(default, deserialize_with = "present_json_value")]
+    vulkan_queue: Option<Value>,
     /// `native` (the default, also when absent) or `script`.
     #[serde(default, rename = "type")]
     pub kind: String,
@@ -259,6 +323,13 @@ pub struct Manifest {
     /// Its own page in the launcher (mod_tools.rs).
     #[serde(default)]
     pub tool: Option<crate::mod_tools::Tool>,
+    /// What it keeps beside each save, which the save editor shows (mod_save_data.rs).
+    #[serde(default)]
+    pub save_data: Option<crate::mod_save_data::SaveData>,
+}
+
+fn present_json_value<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// An id: lower-case letters and digits in words joined by hyphens, at most 64 characters.
@@ -337,11 +408,23 @@ impl Manifest {
 
     /// The rules of MODS.md, section 3, that need nothing but the file: the first broken one.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_manifest(false)
+    }
+
+    /// The source manifest leaves the library list to the build that creates the release archive.
+    pub(crate) fn validate_source(&self) -> Result<(), String> {
+        self.validate_manifest(true)
+    }
+
+    fn validate_manifest(&self, source: bool) -> Result<(), String> {
         if self.format != 2 {
             return Err(format!("format {} is not a native mod's (2)", self.format));
         }
         if !valid_id(&self.id) {
             return Err(format!("its id {:?} is not lower-case words joined by hyphens", self.id));
+        }
+        if let Some(save_data) = &self.save_data {
+            save_data.validate()?;
         }
         if self.name.trim().is_empty() {
             return Err("it has no name".into());
@@ -354,6 +437,11 @@ impl Manifest {
         }
         if self.games.is_empty() || self.games.values().any(Vec::is_empty) {
             return Err("it names no game, or a game with no disc".into());
+        }
+        for s in &self.settings {
+            if let Some(g) = s.games.iter().find(|g| !self.games.contains_key(g.as_str())) {
+                return Err(format!("its setting {:?} is for {g}, which is not one of its games", s.key));
+            }
         }
         match self.kind.as_str() {
             "" | "native" | "script" => {}
@@ -406,6 +494,19 @@ impl Manifest {
                 return Err(format!("its library for {platform} is not a path inside the mod"));
             }
         }
+        let can_declare_vulkan = self.api.as_deref().and_then(parse_api).is_some_and(|api| api >= (1, 20));
+        if self.vulkan_queue.as_ref().is_some_and(|queue| {
+            !queue.is_boolean() || self.is_script() || (!source && self.plugin.is_empty()) || !can_declare_vulkan
+        }) {
+            return Err("\"vulkan_queue\" must be a boolean on a native mod targeting interface 1.20 or later".into());
+        }
+        if can_declare_vulkan
+            && !self.is_script()
+            && self.vulkan_device.as_bool() == Some(true)
+            && self.vulkan_queue.as_ref().and_then(Value::as_bool) != Some(true)
+        {
+            return Err("\"vulkan_device\" requires \"vulkan_queue\": true from interface 1.20".into());
+        }
         if let Some(word) = &self.multiplayer {
             if !matches!(word.as_str(), "gameplay" | "input" | "cosmetic" | "solo") {
                 return Err(format!("\"multiplayer\" is gameplay, input, cosmetic or solo, not {word:?}"));
@@ -454,19 +555,14 @@ impl Manifest {
 
     /// Whether it runs on `game`'s disc `version`, and a library for this system: why not.
     pub fn runs_on(&self, game: &str, version: &str, platform: Option<&str>) -> Result<(), String> {
-        let discs = self.games.get(game).ok_or_else(|| format!("It is not for {game}."))?;
+        let discs = self.games.get(game).ok_or_else(|| "Not for this game.".to_string())?;
         if !discs.iter().any(|d| d == version) {
             return Err(format!("Not for this disc ({version}): it runs on {}.", discs.join(", ")));
         }
         if self.plugin.is_empty() && !self.is_script() {
             return Ok(());
         }
-        let (major, minor) = parse_api(self.api.as_deref().unwrap_or_default()).unwrap_or_default();
-        if major != API_MAJOR || minor > API_MINOR {
-            return Err(format!(
-                "Needs OpenRAC with mod interface {major}.{minor}; this one has {API_MAJOR}.{API_MINOR}."
-            ));
-        }
+        self.check_api_compatibility()?;
         // A script runs wherever the port does, Android included.
         if self.is_script() {
             return Ok(());
@@ -476,6 +572,17 @@ impl Manifest {
             Some(p) => Err(format!("Not built for this computer ({p}).")),
             None => Err("Native mods do not run on this system.".into()),
         }
+    }
+
+    pub(crate) fn check_api_compatibility(&self) -> Result<(), String> {
+        let api = self.api.as_deref().ok_or("it has no \"api\"")?;
+        let (major, minor) = parse_api(api).ok_or_else(|| format!("its api {api:?} is not MAJOR.MINOR"))?;
+        if major != API_MAJOR || minor > API_MINOR {
+            return Err(format!(
+                "Needs OpenRAC with mod interface {major}.{minor}; this one has {API_MAJOR}.{API_MINOR}."
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -643,6 +750,12 @@ pub struct SettingView {
     pub conflicts: Vec<String>,
 }
 
+/// Whether a hook point the manifest lists is `game`'s: an id of another of the mod's games
+/// (`rac2.player.take_damage` while rac1 runs) is not.
+pub fn hook_for_game(m: &Manifest, hook: &str, game: &str) -> bool {
+    !matches!(hook.split_once('.'), Some((g, _)) if g != game && m.games.contains_key(g))
+}
+
 /// Fills each keybind's `conflicts`: the other keybinds of its group that share one of its binds.
 pub fn mark_conflicts(settings: &mut [SettingView]) {
     let binds: Vec<Vec<String>> = settings
@@ -703,7 +816,7 @@ pub struct PluginView {
     pub native: bool,
     /// `native` (runs code on this computer), `script` (runs scripts, sandboxed), `tool` (a page
     /// of its own in the launcher, kept apart from it) or `data`.
-    #[ts(type = "\"native\" | \"script\" | \"tool\" | \"data\" | \"built-in\"")]
+    #[ts(type = "\"native\" | \"script\" | \"tool\" | \"data\" | \"built-in\" | \"always-on\"")]
     pub kind: String,
     /// The installed folder (developer tools show it).
     pub path: String,
@@ -765,6 +878,7 @@ pub fn list(dir: &Path, game: &str, version: &str) -> Result<Vec<PluginView>, St
         let mut settings: Vec<SettingView> = m
             .settings
             .iter()
+            .filter(|spec| spec.for_game(game))
             .map(|spec| SettingView {
                 spec: spec.clone(),
                 value: entry.settings.get(&spec.key).and_then(|v| check_value(spec, v)).unwrap_or(spec.default.clone()),
@@ -773,9 +887,11 @@ pub fn list(dir: &Path, game: &str, version: &str) -> Result<Vec<PluginView>, St
             .collect();
         mark_conflicts(&mut settings);
         // By permanent id (hook_ids.rs): one mod may name a hook point by its name, another by its id.
+        // A mod for several games names each game's by id: another game's are not this one's.
         let shared_hooks = m
             .hooks
             .iter()
+            .filter(|hook| hook_for_game(&m, hook, game))
             .filter_map(|hook| {
                 let hid = crate::hook_ids::id(game, hook);
                 let with: Vec<String> = mods
@@ -784,7 +900,9 @@ pub fn list(dir: &Path, game: &str, version: &str) -> Result<Vec<PluginView>, St
                     .filter(|(e, other)| {
                         e.id != entry.id
                             && e.enabled
-                            && other.as_ref().is_ok_and(|o| o.hooks.iter().any(|h| crate::hook_ids::id(game, h) == hid))
+                            && other.as_ref().is_ok_and(|o| {
+                                o.hooks.iter().any(|h| hook_for_game(o, h, game) && crate::hook_ids::id(game, h) == hid)
+                            })
                     })
                     .map(|(e, other)| other.as_ref().map_or(e.id.clone(), |o| o.name.clone()))
                     .collect();
@@ -813,6 +931,14 @@ pub fn list(dir: &Path, game: &str, version: &str) -> Result<Vec<PluginView>, St
             missing: m.requires.iter().filter(|r| !mods.iter().any(|e| e.id == r.id)).map(|r| r.id.clone()).collect(),
             tool: m.tool.as_ref().map(|t| t.page.clone()),
         });
+    }
+    // The old keyboard-mouse mod is built into the port now, which does not load a copy of it.
+    if crate::keyboard_mouse::supported(game, version) {
+        out.retain(|v| v.id != crate::keyboard_mouse::ID);
+    }
+    // So is OpenRAC Editor's editor-runtime mod (the player of a map's cutscenes and behaviours).
+    if game == "rac1" {
+        out.retain(|v| v.id != EDITOR_RUNTIME);
     }
     Ok(out)
 }
@@ -1039,6 +1165,16 @@ pub fn move_mod(dir: &Path, game: &str, version: &str, id: &str, up: bool) -> Re
 /// player never set the value, and a mod treats it as unset.
 pub const PLAYER_NAME: &str = "${player_name}";
 
+/// Whether a mod that is on in `dir` uses the launcher's Multiplayer name: one of its string
+/// settings defaults to [`PLAYER_NAME`] (the multiplayer mod's name, for one). Settings shows
+/// the name only then.
+pub fn uses_player_name(dir: &Path) -> bool {
+    read_list(dir).unwrap_or_default().iter().filter(|e| e.enabled).any(|e| {
+        read_manifest(&dir.join(&e.id))
+            .is_ok_and(|m| m.settings.iter().any(|s| s.kind == "string" && s.default == PLAYER_NAME))
+    })
+}
+
 /// Shows the placeholder default of string settings as `player_name` (the launcher's Multiplayer
 /// name), in the default and in a value that still is the placeholder. A value the player set is
 /// left as it is.
@@ -1140,6 +1276,60 @@ pub(crate) fn set_values(dir: &Path, id: &str, values: &BTreeMap<String, Value>)
     Ok(skipped)
 }
 
+/// Gives mod `id` the values a mod pack sets for its settings (`wanted`, by key), without
+/// overriding the player. plugins.json holds a value only once the player set one, so a key is
+/// written only when it holds none, or still holds the one the pack's earlier version set
+/// (`before`, from sources.json). A key `before` set that `wanted` no longer does goes back to the
+/// mod's default by the same rule. A key the manifest does not declare, or a value it does not
+/// take, is left out. Returns the values that are the pack's now (as the setting takes them, for
+/// the next `before`) and a line for each value not applied.
+pub(crate) fn apply_pack_settings(
+    dir: &Path,
+    id: &str,
+    wanted: &Map<String, Value>,
+    before: &Map<String, Value>,
+) -> Result<(Map<String, Value>, Vec<String>), String> {
+    let mut mods = read_list(dir)?;
+    let at = position(&mods, id)?;
+    let m = read_manifest(&dir.join(id))?;
+    let spec = |key: &str| m.settings.iter().find(|s| s.key == key);
+    let (mut taken, mut notes) = (Map::new(), Vec::new());
+    let mut changed: Vec<&str> = Vec::new();
+    let stored = &mut mods[at].settings;
+    for (key, value) in wanted {
+        let Some(s) = spec(key) else {
+            notes.push(format!("{id} has no setting {key}"));
+            continue;
+        };
+        let Some(value) = check_value(s, value) else {
+            notes.push(format!("{value} is not a value of {id}'s {key}"));
+            continue;
+        };
+        taken.insert(key.clone(), value.clone());
+        match stored.get(key) {
+            Some(now) if *now == value => {}
+            Some(now) if before.get(key) != Some(now) => notes.push(format!("{id}'s {key} kept at the player's {now}")),
+            _ => {
+                stored.insert(key.clone(), value);
+                changed.push(key);
+            }
+        }
+    }
+    for (key, old) in before {
+        if !wanted.contains_key(key) && stored.get(key) == Some(old) {
+            stored.remove(key);
+            changed.push(key);
+        }
+    }
+    if !changed.is_empty() {
+        write_list(dir, &mods)?;
+        if party_kind(&m) == "gameplay" && changed.iter().any(|key| spec(key).is_some_and(shared_setting)) {
+            forget_code(dir);
+        }
+    }
+    Ok((taken, notes))
+}
+
 /// Puts the mods of `order` in that order among themselves, on the places they hold now: the others
 /// stay where they are.
 pub(crate) fn arrange(dir: &Path, order: &[String]) -> Result<(), String> {
@@ -1178,7 +1368,7 @@ pub fn remove(dir: &Path, game: &str, version: &str, id: &str) -> Result<Vec<Plu
 pub enum Installed {
     /// A native mod, now in the store (`replaced`: an older install of it was there).
     Plugin { id: String, name: String, version: String, replaced: bool, enabled: bool },
-    /// A data pack (format 1): the overrides' to add (editor/overrides.py, actions.json `overrides-add`).
+    /// A data pack (format 1): the overrides' to add (extractor/overrides.py, actions.json `overrides-add`).
     Pack,
 }
 
@@ -1338,7 +1528,7 @@ fn unzip_capped(zip_path: &Path, into: &Path, max_bytes: u64, max_files: usize) 
     let mut written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|e| e.to_string())?.to_string();
         let Some(relative) = entry.enclosed_name().filter(|p| safe_relative(&p.to_string_lossy().replace('\\', "/")))
         else {
             return Err(format!("the .zip names a file outside its folder ({name})"));
@@ -1481,7 +1671,7 @@ pub fn install(dir: &Path, game: &str, version: &str, source: &Path) -> Result<I
         &std::fs::read_to_string(root.join(MANIFEST)).map_err(|e| format!("{MANIFEST} cannot be read ({e})"))?,
     )
     .map_err(|e| format!("{MANIFEST} cannot be read ({e})"))?;
-    if matches!(raw.get("format").and_then(Value::as_u64), Some(1 | 3 | 4)) {
+    if matches!(raw.get("format").and_then(Value::as_u64), Some(1 | 3 | 4 | 5)) {
         return Ok(Installed::Pack);
     }
     let m = read_manifest(&root)?;
@@ -1551,6 +1741,17 @@ pub fn install(dir: &Path, game: &str, version: &str, source: &Path) -> Result<I
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recipe_goes_to_the_data_pack_validator() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("recipe");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(super::MANIFEST), r#"{"format":5,"name":"Recipe"}"#).unwrap();
+        assert!(matches!(
+            super::install(&root.path().join("plugins"), "rac1", "pal", &source).unwrap(),
+            super::Installed::Pack
+        ));
+    }
     use super::*;
     use serde_json::json;
     use std::io::Write;
@@ -1725,7 +1926,7 @@ mod tests {
         let m: Manifest = serde_json::from_value(manifest("a", json!({"games": {"rac1": ["pal"]}}))).unwrap();
         assert!(m.runs_on("rac1", "pal", Some(here())).is_ok());
         assert!(m.runs_on("rac1", "ntsc", Some(here())).unwrap_err().contains("Not for this disc"));
-        assert!(m.runs_on("rac2", "ntsc", Some(here())).unwrap_err().contains("not for rac2"));
+        assert_eq!(m.runs_on("rac2", "ntsc", Some(here())).unwrap_err(), "Not for this game.");
         assert!(m.runs_on("rac1", "pal", Some("windows-arm64")).unwrap_err().contains("Not built"));
         assert!(m.runs_on("rac1", "pal", None).unwrap_err().contains("do not run"));
         let newer: Manifest = serde_json::from_value(manifest("a", json!({"api": "1.99"}))).unwrap();
@@ -1782,6 +1983,37 @@ mod tests {
         // A native mod built for interface 1.0 still loads on 1.1.
         let old: Manifest = serde_json::from_value(manifest("n", json!({"api": "1.0"}))).unwrap();
         assert!(old.runs_on("rac1", "pal", Some(here())).is_ok());
+    }
+
+    #[test]
+    fn vulkan_declarations_are_checked() {
+        let native = |extra: Value| serde_json::from_value::<Manifest>(manifest("native", extra)).unwrap().validate();
+        for fields in [
+            json!({"api": "1.19", "vulkan_device": true}),
+            json!({"api": "1.20"}),
+            json!({"api": "1.20", "vulkan_queue": false}),
+            json!({"api": "1.20", "vulkan_queue": true}),
+            json!({"api": "1.20", "vulkan_device": true, "vulkan_queue": true}),
+        ] {
+            assert_eq!(native(fields), Ok(()));
+        }
+        for fields in [
+            json!({"api": "1.20", "vulkan_queue": null}),
+            json!({"api": "1.20", "vulkan_queue": "true"}),
+            json!({"api": "1.19", "vulkan_queue": false}),
+            json!({"api": "1.20", "plugin": {}, "vulkan_queue": true}),
+        ] {
+            assert!(native(fields).unwrap_err().contains("must be a boolean on a native mod"));
+        }
+        for fields in [
+            json!({"api": "1.20", "vulkan_device": true}),
+            json!({"api": "1.20", "vulkan_device": true, "vulkan_queue": false}),
+        ] {
+            assert!(native(fields).unwrap_err().contains("requires \"vulkan_queue\": true"));
+        }
+        let script: Manifest =
+            serde_json::from_value(script("swap", json!({"api": "1.20", "vulkan_queue": true}))).unwrap();
+        assert!(script.validate().unwrap_err().contains("must be a boolean on a native mod"));
     }
 
     #[test]
@@ -2011,6 +2243,41 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_for_several_games() {
+        // One folder per game's plugins/, the same mod in each: each game shows its own settings
+        // and shares only its own hook points (openrac-mods docs/MULTI_GAME.md).
+        let both = json!({"rac1": ["pal", "ntsc"], "rac2": ["ntsc", "pal", "ntsc2"]});
+        let settings = json!([
+            {"key": "count", "name": "Count", "type": "float", "default": 1.0, "games": ["rac1"]},
+            {"key": "damage", "name": "Damage", "type": "float", "default": 1.0},
+        ]);
+        let hooks = json!(["rac1.player.take_damage", "rac2.player.take_damage"]);
+        for (game, version, keys) in [("rac1", "pal", vec!["count", "damage"]), ("rac2", "ntsc2", vec!["damage"])] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            installed_mod(dir, "both", json!({"games": both, "settings": settings, "hooks": hooks}));
+            installed_mod(dir, "other", json!({"games": both, "hooks": ["rac2.player.take_damage"]}));
+            std::fs::write(
+                dir.join(LIST),
+                r#"{"format": 1, "mods": [{"id": "both", "enabled": true}, {"id": "other", "enabled": true}]}"#,
+            )
+            .unwrap();
+            let views = list(dir, game, version).unwrap();
+            let v = view(&views, "both");
+            assert_eq!(v.state, "ready", "{game}: {}", v.reason);
+            assert_eq!(v.settings.iter().map(|s| s.spec.key.as_str()).collect::<Vec<_>>(), keys, "{game}");
+            let shared: Vec<&str> = v.shared_hooks.iter().map(|h| h.hook.as_str()).collect();
+            assert_eq!(shared, if game == "rac2" { vec!["rac2.player.take_damage"] } else { vec![] }, "{game}");
+        }
+        let m: Manifest = serde_json::from_value(manifest(
+            "bad",
+            json!({"settings": [{"key": "n", "name": "N", "type": "bool", "default": false, "games": ["rac2"]}]}),
+        ))
+        .unwrap();
+        assert!(m.validate().unwrap_err().contains("not one of its games"));
+    }
+
+    #[test]
     fn states_from_the_disc_the_system_and_the_last_start() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -2199,6 +2466,31 @@ mod tests {
         let mut views = list(dir, "rac1", "pal").unwrap();
         show_player_name(&mut views, "SwiftRobot42");
         assert_eq!(views[0].settings[0].value, json!("SwiftRobot42"));
+    }
+
+    #[test]
+    fn the_multiplayer_name_is_used_only_by_a_mod_that_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(!uses_player_name(dir), "no mods");
+        installed_mod(
+            dir,
+            "mp",
+            json!({"settings": [{"key": "name", "name": "Name", "type": "string", "default": "${player_name}"}]}),
+        );
+        installed_mod(dir, "other", json!({"settings": [{"key": "x", "name": "X", "type": "string", "default": ""}]}));
+        std::fs::write(
+            dir.join(LIST),
+            r#"{"format": 1, "mods": [{"id": "mp", "enabled": false}, {"id": "other", "enabled": true}]}"#,
+        )
+        .unwrap();
+        assert!(!uses_player_name(dir), "installed but off");
+        set_enabled(dir, "rac1", "pal", "mp", true).unwrap();
+        assert!(uses_player_name(dir));
+        set_enabled(dir, "rac1", "pal", "other", false).unwrap();
+        assert!(uses_player_name(dir), "the other mod plays no part");
+        set_enabled(dir, "rac1", "pal", "mp", false).unwrap();
+        assert!(!uses_player_name(dir));
     }
 
     fn zip_of(path: &Path, files: &[(&str, &[u8])]) {

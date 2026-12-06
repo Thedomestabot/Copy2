@@ -6,9 +6,10 @@
   // by dragging or a row's menu, or A to Z, for looking only). A search that finds nothing says so
   // here, once, as the lists hide.
   import { app, saveConfig } from "$lib/app.svelte";
-  import { TOOLBAR_FROM, type ModFilter } from "$lib/modsList";
-  import { VIEW, WITH_MODS } from "$lib/modsText";
+  import { type ModFilter, TOOLBAR_FROM } from "$lib/modsList";
+  import { CHECKED_ONLY, VIEW, WITH_MODS } from "$lib/modsText";
   import { modsView, searching, total, totalFound, totalOn } from "$lib/modsView.svelte";
+
   import Icon from "./Icon.svelte";
 
   const FILTERS: { id: ModFilter; label: string }[] = [
@@ -19,11 +20,19 @@
   ];
   /** The kinds the player has: one with none is left out (All always shows). */
   const shown = $derived(FILTERS.filter((f) => f.id === "all" || total(f.id) > 0));
+  const checkedOnly = $derived(app.config?.checkedOnly ?? false);
   /** Shown from that many rows, and while it hides any: removing mods during a search never
    *  leaves rows hidden with no way to show them. */
   const visible = $derived(
-    total() >= TOOLBAR_FROM || searching() || modsView.filter !== "all" || modsView.sort !== "order",
+    total() >= TOOLBAR_FROM ||
+      searching() ||
+      modsView.filter !== "all" ||
+      modsView.sort !== "order" ||
+      checkedOnly,
   );
+  async function setCheckedOnly(on: boolean) {
+    if (app.config) await saveConfig({ ...app.config, checkedOnly: on });
+  }
   /** The Mods switch under Play is off (the default): Play starts the game without these. */
   const purist = $derived(!(app.config?.playWithMods ?? false));
 
@@ -86,8 +95,17 @@
         >
       {/each}
     </div>
+    <label class="checked">
+      <input
+        type="checkbox"
+        checked={checkedOnly}
+        onchange={(e) => void setCheckedOnly(e.currentTarget.checked)}
+      />{CHECKED_ONLY}
+    </label>
   </div>
-  {#if searching() && totalFound() === 0}<p class="none" role="status">{VIEW.none(modsView.query.trim())}</p>{/if}
+  {#if searching() && totalFound() === 0}<p class="none" role="status">
+      {VIEW.none(modsView.query.trim())}
+    </p>{/if}
 {/if}
 
 <style>
@@ -98,7 +116,10 @@
     gap: 10px;
     padding: 8px 10px 8px 12px;
     border-radius: var(--radius-sm);
-    background: var(--panel-hi);
+    /* Warm, as the Get mods card: a hint about the game, not a grey slab. */
+    background: color-mix(in srgb, var(--amber) 9%, var(--panel));
+    --control: color-mix(in srgb, var(--amber) 16%, var(--panel));
+    --control-hi: color-mix(in srgb, var(--amber) 24%, var(--panel));
     font-size: 0.8125rem;
     color: var(--body);
   }
@@ -106,6 +127,23 @@
   .notice > :global(svg) {
     flex: none;
     color: var(--amber);
+  }
+
+  .checked {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.8125rem;
+    color: var(--body);
+    cursor: pointer;
+  }
+
+  /* No browser margin: the box lines up with the search field's left edge. */
+  .checked input {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    accent-color: var(--amber);
   }
 
   .none {
@@ -128,14 +166,32 @@
     gap: 8px;
     min-width: 0;
     padding: 0 10px;
-    border: 1px solid var(--line-strong);
-    border-radius: 999px;
-    background: var(--panel);
+    border-radius: var(--radius-sm);
+    background: var(--control);
     color: var(--soft);
   }
 
+  /* The whole bar is the field: the ring and the hover take all of it, icon too, not only the
+     input inside. */
   .find:focus-within {
-    border-color: var(--amber);
+    background: var(--on-fill);
+    color: var(--amber);
+    box-shadow: inset 0 0 0 2px var(--amber);
+  }
+
+  @media (hover: hover) {
+    :global(html:where(:not([data-input="pad"]))) .find:hover:not(:focus-within) {
+      background: var(--control-hi);
+    }
+
+    :global(html:where(:not([data-input="pad"]))) .find input:hover:not(:disabled) {
+      background: none;
+    }
+  }
+
+  .find input:focus,
+  .find input:focus-visible {
+    box-shadow: none;
   }
 
   .find input {
@@ -143,6 +199,7 @@
     min-width: 0;
     border: 0;
     background: none;
+    box-shadow: none;
     padding: 9px 0;
     color: var(--text);
     outline: none;
@@ -155,6 +212,7 @@
   .clear {
     border: 0;
     background: none;
+    box-shadow: none;
     padding: 4px;
     color: var(--soft);
   }
@@ -162,11 +220,8 @@
   .kinds {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px;
-    padding: 3px;
-    border: 1px solid var(--line-strong);
-    border-radius: 999px;
-    background: var(--panel);
+    /* Filter chips, each on its own: no strip joining them. */
+    gap: 6px;
   }
 
   .kinds button {
@@ -174,7 +229,7 @@
     align-items: center;
     gap: 6px;
     border: 0;
-    background: none;
+    background: var(--control);
     padding: 6px 12px;
     font-size: 0.8125rem;
     font-weight: 600;
@@ -188,9 +243,8 @@
   }
 
   .kinds button.on {
-    background: var(--panel-hi);
+    background: var(--on-fill);
     color: var(--amber);
-    box-shadow: inset 0 0 0 1px var(--line-strong);
   }
 
   .kinds button.on b {

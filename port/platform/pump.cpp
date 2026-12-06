@@ -4,10 +4,11 @@
 #include "platform/pump.h"
 
 #include <SDL3/SDL.h>
+#if defined(OPENRAC_IOS)
+#include <atomic>
+#endif
 
-#include <deque>
-
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(OPENRAC_IOS)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -18,7 +19,7 @@
 
 namespace openrac::platform {
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(OPENRAC_IOS)
 
 namespace {
 
@@ -101,95 +102,86 @@ int run_pumped(int (*program)(void*), void* argument) {
     return pump.result;
 }
 
-bool poll_event(SDL_Event& event) {
-    if (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0) {
-        return true;
-    }
+void pump_events() {
     if (pump.program_fiber != nullptr && GetCurrentThreadId() == pump.thread && GetCurrentFiber() == pump.program_fiber) {
         if (pump.held && SDL_GetTicksNS() - pump.entered < kHeldTurnNs) {
-            return false;  // the turn is not over: the pump reads the system's events after it
+            return;  // the turn is not over: the pump reads the system's events after it
         }
         SwitchToFiber(pump.pump_fiber);  // the pump reads the system's events and hands back
     } else {
         SDL_PumpEvents();
     }
+}
+
+bool poll_event(SDL_Event& event) {
+    if (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0) {
+        return true;
+    }
+    pump_events();
     return SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) > 0;
 }
 
 #else
 
+#if defined(OPENRAC_IOS)
+namespace {
+std::atomic_bool backgrounded = false;
+void (*background_handler)() = nullptr;
+
+bool SDLCALL lifecycle(void*, SDL_Event* event) {
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND && !backgrounded.exchange(true)) {
+        if (background_handler != nullptr) {
+            background_handler();
+        }
+        log::info("iOS: rendering suspended");
+    } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND && backgrounded.exchange(false)) {
+        log::info("iOS: rendering resumed");
+    }
+    return true;
+}
+}  // namespace
+
+void set_background_handler(void (*handler)()) {
+    SDL_RemoveEventWatch(lifecycle, nullptr);
+    background_handler = handler;
+    backgrounded = false;
+    if (handler != nullptr) {
+        SDL_AddEventWatch(lifecycle, nullptr);
+    }
+}
+#endif
+
 int run_pumped(int (*program)(void*), void* argument) {
     return program(argument);
 }
 
+void pump_events() {
+    SDL_PumpEvents();
 #if defined(OPENRAC_IOS)
-
-namespace {
-
-// iOS: an app in the background may not use the GPU (its command buffers fail and Metal's device is
-// lost), and it is suspended a few seconds after it leaves the screen. SDL gives the events that
-// say so (SDL_EVENT_WILL_ENTER_BACKGROUND and the three others) to its event watchers only, inside
-// UIKit's call, and never queues them: watch() keeps them for the program. The program's next read
-// of its events after the app leaves waits here, reading the system's (SDL_WaitEventTimeout runs
-// UIKit's loop), until the app is in front again; what arrived meanwhile then goes to the program
-// in order. UIKit calls on the main thread, the one that reads the events.
-bool leaving = false;
-bool in_front = true;
-std::deque<SDL_Event> arrived;
-
-bool SDLCALL watch(void*, SDL_Event* event) {
-    switch (event->type) {
-        case SDL_EVENT_WILL_ENTER_BACKGROUND:
-            leaving = true;
-            in_front = false;
-            break;
-        case SDL_EVENT_DID_ENTER_FOREGROUND:
-            in_front = true;
-            break;
-        case SDL_EVENT_DID_ENTER_BACKGROUND:
-        case SDL_EVENT_WILL_ENTER_FOREGROUND:
-            break;
-        default:
-            return true;
+    // The render worker's completion wait also pumps SDL. Once the lifecycle callback has
+    // drained the GPU, keep that wait from returning to frame recording until the app resumes.
+    while (backgrounded && !SDL_HasEvent(SDL_EVENT_QUIT)) {
+        SDL_Delay(10);
+        SDL_PumpEvents();
     }
-    arrived.push_back(*event);
-    return true;
+#endif
 }
 
-void wait_for_foreground() {
-    log::info("ios: leaving the screen, the game waits");
-    SDL_Event event;
-    while (!in_front) {
-        if (SDL_WaitEventTimeout(&event, 100)) {
-            arrived.push_back(event);
+bool poll_event(SDL_Event& event) {
+#if defined(OPENRAC_IOS)
+    const bool found = SDL_PollEvent(&event);
+    while (backgrounded) {
+        SDL_Event pending;
+        if (SDL_WaitEventTimeout(&pending, 100) && pending.type == SDL_EVENT_QUIT) {
+            event = pending;
+            return true;
         }
     }
-    log::info("ios: back in front, after {} events", arrived.size());
-}
-
-}  // namespace
-
-bool poll_event(SDL_Event& event) {
-    [[maybe_unused]] static const bool watching = SDL_AddEventWatch(watch, nullptr);
-    if (leaving) {
-        leaving = false;
-        wait_for_foreground();
-    }
-    if (arrived.empty()) {
-        return SDL_PollEvent(&event);
-    }
-    event = arrived.front();
-    arrived.pop_front();
-    return true;
-}
-
+    return found;
 #else
-
-bool poll_event(SDL_Event& event) {
     return SDL_PollEvent(&event);
-}
-
 #endif
+}
 
 #endif
 

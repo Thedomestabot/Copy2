@@ -85,6 +85,14 @@ class ManifestRules(unittest.TestCase):
         # Data only: no plugin, no api needed.
         self.assertEqual(pm.check_manifest(changed(plugin=None, api=None)), [])
 
+    def test_vulkan_device_requires_queue_opt_in(self):
+        self.assertEqual(pm.check_manifest(changed(plugin=None, api="1.19", vulkan_device=True)), [])
+        self.assertEqual(pm.check_manifest(changed(plugin=None, api="1.20", vulkan_device=True)),
+                         ["vulkan_device: requires vulkan_queue: true from interface 1.20"])
+        self.assertEqual(pm.check_manifest(changed(plugin=None, api="1.20", vulkan_device=True, vulkan_queue=True)),
+                         ["vulkan_queue: a boolean on a native mod targeting interface 1.20 or later"])
+        self.assertEqual(pm.check_manifest(changed(api="1.20", vulkan_device=True, vulkan_queue=True)), [])
+
     def test_games(self):
         for bad in ({}, {"rac1": []}, {"rac1": "pal"}, {"RAC1": ["pal"]}, []):
             self.assertTrue(pm.check_manifest(changed(games=bad)), bad)
@@ -186,6 +194,32 @@ class ManifestRules(unittest.TestCase):
             self.assertTrue(pm.check_manifest(changed(hooks=["Hero_TakeDamage"]), bindings=Path(d)))
             self.assertIsNone(pm.hook_names("rac2", Path(d)))
 
+
+    def test_a_mod_for_several_games(self):
+        # Each game's hook points by id, checked against that game's table; aliases only for one game.
+        both = {"rac1": ["pal", "ntsc"], "rac2": ["ntsc", "pal", "ntsc2"]}
+        self.assertEqual(pm.check_manifest(changed(games=both, hooks=["rac1.player.take_damage",
+                                                                       "rac2.player.take_damage"])), [])
+        self.assertIn("is not a hook point of rac2",
+                      " ".join(pm.check_manifest(changed(games=both, hooks=["rac2.player.turn_to_heading"]))))
+        self.assertIn("by id", " ".join(pm.check_manifest(changed(games=both, hooks=["Hero_TakeDamage"]))))
+        # A rac2 id in a mod that is not for rac2 is no hook point of its game.
+        self.assertTrue(pm.check_manifest(changed(hooks=["rac2.player.take_damage"])))
+
+    def test_a_mod_for_up_your_arsenal(self):
+        # rac3's table: its hook points by id or alias, checked against it alone.
+        rac3 = {"rac3": ["pal", "ntsc"]}
+        self.assertEqual(pm.check_manifest(changed(games=rac3, hooks=["rac3.player.take_damage", "Item_Give"])), [])
+        self.assertIn("is not a hook point of rac3",
+                      " ".join(pm.check_manifest(changed(games=rac3, hooks=["rac3.player.turn_to_heading"]))))
+        self.assertIn("rac3.bolt.collect", pm.hook_names("rac3"))
+
+    def test_a_setting_for_some_games(self):
+        both = {"rac1": ["pal"], "rac2": ["ntsc"]}
+        setting = {"key": "count", "name": "Count", "type": "bool", "default": False}
+        self.assertEqual(pm.check_manifest(changed(games=both, hooks=[], settings=[dict(setting, games=["rac1"])])), [])
+        for only in ([], ["rac3"], "rac1", [1]):
+            self.assertTrue(pm.check_manifest(changed(games=both, hooks=[], settings=[dict(setting, games=only)])), only)
 
 class Archives(unittest.TestCase):
     def setUp(self):

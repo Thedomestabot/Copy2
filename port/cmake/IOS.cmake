@@ -78,7 +78,7 @@ target_link_libraries(openrac_moltenvk_static INTERFACE
   "-framework Foundation" "-framework CoreGraphics")
 
 # ---- the application bundle ----
-#   openrac_ios_app(openrac-rac1-ntsc NAME "Ratchet & Clank (NTSC)" ID dev.openrac.rac1-ntsc ICON <png>)
+#   openrac_ios_app(openrac-rac2-ntsc2 NAME "Ratchet & Clank: Going Commando (NTSC)" ID dev.openrac.rac2-ntsc2 ICON <png>)
 #
 # builds the target as <build>/apps/<target>/OpenRAC.app: the program OpenRAC, Info.plist (a game
 # held sideways, full screen, with its Documents folder shown in the Files app, where the player
@@ -88,8 +88,9 @@ set(OPENRAC_IOS_SIGN_IDENTITY "" CACHE STRING
     "Code signing identity for a device build (security find-identity -v -p codesigning); empty: ad hoc")
 set(OPENRAC_IOS_PROFILE "" CACHE FILEPATH "Provisioning profile embedded in a device build")
 set(OPENRAC_IOS_BUNDLE_ID "" CACHE STRING "Bundle identifier, when the profile names another than dev.openrac.<id>")
+set(OPENRAC_IOS_GAME "" CACHE STRING "Single game id to configure when building for iOS (empty: all)")
 # BeeWare's Python-Apple-support (https://github.com/beeware/Python-Apple-support, PSF licence):
-# its Python.xcframework, which tools/build_ios.py --python downloads. Empty: no setup on the
+# its Python.xcframework, which tools/build_ios.py --setup downloads. Empty: no setup on the
 # device, the data folder made on a Mac.
 set(OPENRAC_IOS_PYTHON_XCFRAMEWORK "" CACHE PATH "Python-Apple-support's Python.xcframework (setup on the device)")
 if(OPENRAC_IOS_PYTHON_XCFRAMEWORK)
@@ -283,7 +284,7 @@ function(openrac_ios_app target)
       VERBATIM)
     # A new script, or a change to one, links the program again: what puts them in the bundle and
     # signs it runs after a link.
-    file(GLOB_RECURSE setup_scripts CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/../editor/*.py"
+    file(GLOB_RECURSE setup_scripts CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/../extractor/*.py"
          "${PROJECT_SOURCE_DIR}/../tools/openrac_common/*.py")
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${PROJECT_SOURCE_DIR}/ios/python.sh"
                  "${PROJECT_SOURCE_DIR}/../tools/extractor.py" ${setup_scripts})

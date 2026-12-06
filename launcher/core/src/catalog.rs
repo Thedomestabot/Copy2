@@ -23,6 +23,8 @@ pub struct Game {
     /// `rac1`, `rac2`, ...: the directory under `games/`.
     pub id: String,
     pub title: String,
+    /// The game's short name in texts ("GC"): `short` in game.json, else the id.
+    pub short: String,
     pub year: Option<u32>,
     /// Names other regions released the game under (`"pal": "Ratchet: Gladiator"`).
     pub titles: BTreeMap<String, String>,
@@ -74,6 +76,10 @@ pub struct FileSpec {
     pub size: Option<u64>,
     #[serde(default)]
     pub sha1: Option<String>,
+    /// The disc's version, as its `SYSTEM.CNF` says it (`VER = 2.00`): what tells two releases of
+    /// one serial apart (Going Commando's v1.01 and v2.00 both boot `SCUS_972.68`).
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// One input `openrac.py setup` places: `from` is `disc`, `boot`,
@@ -140,6 +146,8 @@ struct RawGame {
     id: String,
     title: String,
     #[serde(default)]
+    short: Option<String>,
+    #[serde(default)]
     year: Option<u32>,
     #[serde(default)]
     titles: BTreeMap<String, String>,
@@ -151,8 +159,8 @@ struct RawGame {
 
 #[derive(Deserialize)]
 struct RawVersion {
-    /// Where the version's tree lives, when not games/<game>/<version> (rac1's PAL tree is the
-    /// merged games/rac1 itself).
+    /// Where the version's tree lives, when not games/<game>/<version> (rac1's PAL v1.00 and Japanese
+    /// releases are built from games/rac1/decomp).
     #[serde(default)]
     dir: Option<String>,
     #[serde(default)]
@@ -222,6 +230,20 @@ pub fn load_with(root: &Path, cache: Option<&Path>) -> Result<Catalog, String> {
     Ok(Catalog { games })
 }
 
+/// Game `game`'s short name for texts ("GC" for rac2), read from its game.json alone; the id
+/// when the manifest has none or cannot be read.
+pub fn short_name(root: &Path, game: &str) -> String {
+    #[derive(Deserialize)]
+    struct Short {
+        short: Option<String>,
+    }
+    std::fs::read_to_string(root.join("games").join(game).join("game.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Short>(&text).ok())
+        .and_then(|m| m.short)
+        .unwrap_or_else(|| game.to_string())
+}
+
 /// The rows of a progress file: the ones that can be read. A row that is malformed (a figure
 /// of the wrong kind) is left out, not the whole file: one bad row must not take every game's
 /// figures away.
@@ -289,7 +311,8 @@ fn game(raw: RawGame, summary: &BTreeMap<String, RawSummaryRow>) -> Result<Game,
             }
         });
     }
-    Ok(Game { id: raw.id, title: raw.title, year: raw.year, titles: raw.titles, videos, versions })
+    let short = raw.short.unwrap_or_else(|| raw.id.clone());
+    Ok(Game { id: raw.id, title: raw.title, short, year: raw.year, titles: raw.titles, videos, versions })
 }
 
 /// One project of bytematch.dev's /api/v1/projects: where it is, the version its figures are for,
@@ -473,6 +496,26 @@ impl Catalog {
         self.games.iter().flat_map(|g| &g.versions).find(|v| v.key == key)
     }
 
+    /// The version a disc is, by the serial its `SYSTEM.CNF` boots and, where releases share one
+    /// (Going Commando's v1.01 and v2.00: `SCUS_972.68`), the disc version it states (`VER`).
+    /// `game` limits it to one game. None for a disc of no version here, and for a shared serial
+    /// whose `VER` names none of them.
+    pub fn version_of_disc(&self, game: Option<&str>, serial: &str, disc_version: Option<&str>) -> Option<&Version> {
+        let mut candidates = self
+            .games
+            .iter()
+            .flat_map(|g| &g.versions)
+            .filter(|v| v.serial == serial && game.is_none_or(|g| v.game == g));
+        let first = candidates.next()?;
+        let rest: Vec<&Version> = candidates.collect();
+        if rest.is_empty() {
+            return Some(first);
+        }
+        let stated =
+            |v: &&Version| v.disc.as_ref().and_then(|d| d.version.as_deref()).is_some_and(|d| Some(d) == disc_version);
+        std::iter::once(first).chain(rest).find(stated)
+    }
+
     pub fn version_keys(&self) -> Vec<String> {
         self.games.iter().flat_map(|g| &g.versions).map(|v| v.key.clone()).collect()
     }
@@ -488,14 +531,57 @@ mod tests {
         let catalog = load(&checkout()).expect("the checkout's game.json files parse");
         let ids: Vec<_> = catalog.games.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(ids, ["rac1", "rac2", "rac3", "rac4", "rac5", "rac6"]);
+        let shorts: Vec<_> = catalog.games.iter().map(|g| g.short.as_str()).collect();
+        assert_eq!(shorts, ["RAC", "GC", "UYA", "DL", "SM", "SAC"]);
+        assert_eq!(short_name(&checkout(), "rac2"), "GC");
+        assert_eq!(short_name(&checkout(), "rac9"), "rac9", "the id when there is no game.json");
         // In game.json's order: rac1's PAL first.
         assert_eq!(
             catalog.version_keys(),
-            ["rac1/pal", "rac1/ntsc", "rac2/ntsc", "rac2/pal", "rac3/ntsc", "rac4/ntsc", "rac5/ntsc", "rac6/ntsc"]
+            [
+                "rac1/pal",
+                "rac1/ntsc",
+                "rac1/pal1",
+                "rac1/jp",
+                "rac2/ntsc",
+                "rac2/pal",
+                "rac2/ntsc2",
+                "rac3/ntsc",
+                "rac3/pal",
+                "rac4/ntsc",
+                "rac4/pal",
+                "rac5/ntsc",
+                "rac6/ntsc"
+            ]
         );
+        // Going Commando's v1.01 and v2.00 boot the same serial; the disc's VER tells them apart.
+        let v1 = catalog.version_of_disc(None, "SCUS_972.68", Some("1.01")).map(|v| v.key.as_str());
+        let v2 = catalog.version_of_disc(Some("rac2"), "SCUS_972.68", Some("2.00")).map(|v| v.key.as_str());
+        assert_eq!((v1, v2), (Some("rac2/ntsc"), Some("rac2/ntsc2")));
+        assert!(catalog.version_of_disc(None, "SCUS_972.68", Some("3.00")).is_none());
+        let pal = catalog.version_of_disc(None, "SCES_516.07", None).map(|v| v.key.as_str());
+        assert_eq!(pal, Some("rac2/pal"));
+        assert!(catalog.version_of_disc(Some("rac1"), "SCES_516.07", None).is_none());
+        let uya_pal = catalog.version_of_disc(None, "SCES_524.56", Some("1.00")).map(|v| v.key.as_str());
+        assert_eq!(uya_pal, Some("rac3/pal"));
+        // Ratchet: Gladiator is Deadlocked's PAL disc: the same game, another serial.
+        let gladiator = catalog.version_of_disc(None, "SCES_532.85", Some("1.00")).map(|v| v.key.as_str());
+        assert_eq!(gladiator, Some("rac4/pal"));
+        assert!(catalog.version_of_disc(Some("rac3"), "SCES_532.85", Some("1.00")).is_none());
+        // Deadlocked's public online beta (SCUS_974.87) is not a disc the tools read.
+        assert!(catalog.version_of_disc(None, "SCUS_974.87", Some("1.00")).is_none());
+        // Ratchet & Clank's PAL v1.00 and v2.00 boot the same serial; the disc's VER tells them apart.
+        let rac1 =
+            |disc_version| catalog.version_of_disc(Some("rac1"), "SCES_509.16", disc_version).map(|v| v.key.as_str());
+        assert_eq!((rac1(Some("2.00")), rac1(Some("1.00"))), (Some("rac1/pal"), Some("rac1/pal1")));
+        assert_eq!(rac1(Some("3.00")), None);
+        let jp = catalog.version_of_disc(None, "SCPS_150.37", Some("1.02")).map(|v| v.key.as_str());
+        assert_eq!(jp, Some("rac1/jp"));
+        let ntsc = catalog.version_of_disc(None, "SCUS_971.99", Some("1.00")).map(|v| v.key.as_str());
+        assert_eq!(ntsc, Some("rac1/ntsc"));
         let pal = catalog.version("rac1/pal").unwrap();
         assert_eq!(pal.serial, "SCES_509.16");
-        assert_eq!(pal.dir, "games/rac1");
+        assert_eq!(pal.dir, "games/rac1/decomp");
         assert!(pal.disc.as_ref().is_some_and(|d| d.size.is_some() && d.sha1.is_some()));
     }
 

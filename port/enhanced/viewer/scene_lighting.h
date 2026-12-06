@@ -73,6 +73,7 @@ public:
         std::uint32_t model, std::uint32_t first, std::uint32_t count
     ) const override;
     void bind_surface_layer(const renderer::Shader& shader, int layer) const override;
+    void bind_moby_model(const renderer::Shader& shader, std::uint32_t model) const override;
     std::string motion_fragment(std::string source) const override;
 
 #ifdef OPENRAC_LIGHT_AUTHORING
@@ -101,6 +102,8 @@ public:
     void draw_atmosphere_sky(const renderer::RenderTarget&) override;
     std::string atmosphere_source() const override;
     void bind_atmosphere(const renderer::Shader&) const override;
+    bool enhanced_materials_enabled() const override;
+    bool material_original(std::uint32_t model, int slot) const override;
     void bind_material(
         const renderer::Shader& shader,
         std::uint32_t model,
@@ -111,10 +114,21 @@ public:
         std::uint32_t model, int slot, const scene::Material& original
     ) const override;
     std::uint64_t material_variant(std::uint32_t model, int slot) const override;
+    bool material_glass(std::uint32_t model, int slot) const override;
     std::array<float, 3> sky_tint(std::uint32_t model, int slot) const override;
     std::string early_fragment(std::string source) const override;
+
+    bool coverage_view() const override { return mode() == 4; }
+
+    int probe_mode_for_layer(scene::Layer layer, bool all_static_receivers) const override {
+        return m_probes.mode_for_layer(layer, all_static_receivers);
+    }
+
     // Resolves the primary sunlight override for direct lighting and shadows.
     renderer::Vec3 sunlight_direction(renderer::Vec3 authored) const override;
+    renderer::Vec3 default_sunlight_direction(renderer::Vec3 authored) const override;
+    std::optional<renderer::Vec3> sunlight_colour() const override;
+    std::optional<std::array<float, 2>> directional_light_gains() const override;
 
     bool early_supported() const override;
 
@@ -126,11 +140,14 @@ public:
     bool active() const override;
     int mode() const override;
     void set_mode(int mode) override;
+    void set_review_view(std::optional<int> view) override;
+    void set_coverage_view(std::optional<bool> shown) override;
     void set_lighting(bool enabled, float multiplier) override;
     void set_material_overrides(bool enabled) override;
     void set_bias(float normal, float view) override;
     void set_sunlight_direction(std::optional<renderer::Vec3> direction) override;
-    void set_spheres(bool shown) override;
+    void set_sunlight_colour(std::optional<renderer::Vec3> colour) override;
+    void set_spheres(bool shown, bool show_invalid) override;
     void set_area_lights(bool shown) override;
     void set_medial_axis_debug(bool shown) override;
     void set_environment_probe_debug(bool shown) override;

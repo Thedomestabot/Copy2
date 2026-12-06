@@ -2,9 +2,11 @@
 
 What presses the game's pad: the files that say it, how they layer, the
 names in them, which controller each player is, and the menu's Controls tab
-that changes them. Keyboard and mouse remapping are not done yet: the
-keyboard keeps the button bindings of `bind_*` (keys named in them) and the
-port's own stick keys, and the mouse is a mod's (the `keyboard-mouse` mod).
+that changes them. In Ratchet & Clank the keyboard and mouse are the
+built-in Keyboard and mouse's ([KEYBOARD_MOUSE.md](KEYBOARD_MOUSE.md)), with
+binds of their own on the launcher's Mods tab; elsewhere the keyboard keeps
+the button bindings of `bind_*` (keys named in them) and the port's own
+stick keys.
 
 Code: [platform/bindings.h](../../port/platform/bindings.h) (the names, the
 table the pad is pressed from, the tuning, what is held back when it
@@ -74,7 +76,7 @@ Resetting:
 - one player: that player's own lines (`p1.*` or `p2.*`) leave the file, and
   the player reads every player's controls again.
 
-The bindings that [#123](https://github.com/OpenRAC/OpenRAC/pull/123) kept in
+Bindings that older versions kept in
 `settings/<id>.ini` (`bind_*` keys) move once into `<game>.ini` at the next
 start, those the file does not already name, and leave the settings file.
 
@@ -133,6 +135,17 @@ Two controls may share a pad input: both press. The Controls tab marks them.
 | `pad_trigger_threshold` | about `13`, `1` to `100` (percent) | How far a trigger goes before it holds its button |
 | `pad_face_buttons` | `position`, `labels` | `labels`: a pad marked Nintendo's way (A on the right) is read by its marks, so the button marked A is `PadSouth` |
 | `pad_background` | `0` (default), `1` | `1`: the controllers count while another window has the keyboard (the game alt-tabbed or minimised) |
+| `pad_rumble` | `100`, `0` (off) to `200` (percent) | Vibration strength |
+| `pad_rumble_style` | `enhanced`, `classic` | `enhanced`: tuned for modern controllers (below); `classic`: the game's raw values |
+| `pad_rumble_triggers` | `0`, `1` | `1`: also vibrate the triggers (Xbox One and later) |
+| `pad_rumble_phone` | `1`, `0` | With touch controls (Android), vibrate the phone |
+
+Vibration comes from the game itself. Going Commando and Deadlocked set the
+DualShock 2 motors through their pad library, and the port passes the
+values on. Ratchet & Clank never uses its motors, so it does not vibrate,
+just like on the PS2. `enhanced` ([rumble.h](../../port/platform/rumble.h))
+adds a short spin-up and fade to each motor and a stronger start for very
+short pulses. If the game stops sending, the pad stops within 0.25 s.
 
 The settings apply to the controller's own stick before anything reads it,
 so a stick bound to another stick or to a button is tuned the same way. The
@@ -203,15 +216,18 @@ N as every player" takes their own controls away):
   (on a desktop) whether the controllers play in the background.
 - **Players**: the controllers connected, each lit while a button is pressed
   on it, and each player's controller and keyboard.
-- **Menu** (desktop): the key and the controller button that open the menu.
 - **Touch controls** (touch screens): the on-screen buttons' size, the
   camera's speed, and editing where the buttons sit.
 - **Reset**: this game's controls back to every game's, or every game's to
   the defaults (pressed twice).
+- **Hotkeys** (desktop, a sub tab of its own after Gamepad and Keyboard and
+  mouse): the key and the controller button that open the menu, and the
+  port's own keys (section 8). They are not game actions, so the other sub
+  tabs hold only the game's controls.
 
 ## 7. What it cannot do
 
-- The game never sees pressure: the pad library's replacement
+- The game never sees pressure: the port's pad report
   ([lib/pad.c](../../port/game/common/lib/pad.c)) rebuilds it from the
   buttons. A trigger's travel presses a button past the press point; its
   depth goes no further ([CONTROLLERS.md](CONTROLLERS.md), section 8).
@@ -221,10 +237,38 @@ N as every player" takes their own controls away):
 - A controller SDL does not know as a gamepad, and that no mapping in
   `gamecontrollerdb.txt` (section 1) names, is not read. SDL's own list
   covers most.
-- The port's keys (F1 to F13, Alt) do what they do whatever is bound.
+- The menu key (F13) does what it does whatever is bound.
 - The defaults are the same DualShock 2 layout for every game.
 
 The launcher has the commands a controls page will use (`controls_view`, for
 every player or one, `controls_set`, `controls_reset`, `controls_reset_player`,
 `controls_reset_players`, `controls_export`, `controls_import`,
 `controls_copy`) and no page yet.
+
+## 8. Shortcuts
+
+The port's own keys, in `global.ini` for every game, as `shortcut_<id> = keys`:
+keys by comma, each with `Ctrl+`, `Shift+` or `Alt+` before it when held
+(`shortcut_full_screen = F11,Alt+Enter`). Empty binds none; a shortcut the file
+does not name has its default. The menu's Controls tab (Hotkeys) and the
+launcher's Settings, Controls change them.
+
+| Shortcut | Key | Default |
+|---|---|---|
+| Screenshot | `shortcut_screenshot` | `F12` |
+| Full screen | `shortcut_full_screen` | `F11,Alt+Enter` |
+| Volume down | `shortcut_volume_down` | `F9` |
+| Volume up | `shortcut_volume_up` | `F10` |
+| Frame counter | `shortcut_frame_counter` | `F2` |
+| Enhanced graphics | `shortcut_enhanced_graphics` | `F4` |
+| Show or hide the texture pack | `shortcut_texture_pack` | `Ctrl+F2` |
+| Stats panel (Developer) | `shortcut_stats_panel` | `F3` |
+| Record diagnostics (Developer) | `shortcut_record_diagnostics` | `Ctrl+F3` |
+| Pause and resume (Developer) | `shortcut_pause` | `F5` |
+| Step one tick (Developer) | `shortcut_step_tick` | `F6` |
+| Slower (Developer) | `shortcut_slower` | `F7` |
+| Faster (Developer) | `shortcut_faster` | `F8` |
+| Level select (Developer) | `shortcut_level_select` | `F1` |
+
+Resetting every game's controls leaves the shortcuts as they are; Hotkeys back
+to the defaults removes their lines.

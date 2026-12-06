@@ -19,8 +19,8 @@
 #include <string_view>
 #include <utility>
 
+#include "renderer/gl/shader.h"
 #include "renderer/renderer.h"
-#include "renderer/shader.h"
 #include "scene/level.h"
 
 namespace openrac::scene {
@@ -66,6 +66,9 @@ public:
     // Zero restores the original surface and supplies complete resources for temporal draws.
     virtual void bind_surface_layer(const renderer::Shader&, int) const {}
 
+    // Each moby group's model, before its draws: hero-only paths can be switched off.
+    virtual void bind_moby_model(const renderer::Shader&, std::uint32_t) const {}
+
     // Temporal coverage must use the same optional surface mask as colour rendering.
     virtual std::string motion_fragment(std::string source) const { return source; }
 
@@ -101,6 +104,10 @@ public:
 
     virtual void bind_atmosphere(const renderer::Shader&) const {}
 
+    virtual bool enhanced_materials_enabled() const { return false; }
+
+    virtual bool material_original(std::uint32_t, int) const { return false; }
+
     // Optional shading of the authored material on the current model.
     virtual void bind_material(const renderer::Shader&, std::uint32_t, int, const Material&) const {
     }
@@ -113,6 +120,9 @@ public:
     // Separates cached state when different object types share the same original texture material.
     virtual std::uint64_t material_variant(std::uint32_t, int) const { return 0; }
 
+    // Glass assignments move ordinary geometry into the existing transparent colour pass.
+    virtual bool material_glass(std::uint32_t, int) const { return false; }
+
     // Returns the authored RGB multiplier for a sky shell, white for original rendering.
     virtual std::array<float, 3> sky_tint(std::uint32_t, int) const { return {1, 1, 1}; }
 
@@ -122,8 +132,22 @@ public:
     // Returns the configured primary sunlight direction, or the authored direction without an override.
     virtual renderer::Vec3 sunlight_direction(renderer::Vec3 authored) const = 0;
 
+    virtual renderer::Vec3 default_sunlight_direction(renderer::Vec3 authored) const {
+        return authored;
+    }
+
+    // Primary direct-light RGB to upload in place of each set's authored colour.
+    virtual std::optional<renderer::Vec3> sunlight_colour() const { return std::nullopt; }
+
+    virtual std::optional<std::array<float, 2>> directional_light_gains() const {
+        return std::nullopt;
+    }
+
     // Returns whether this GPU and build can draw the early lighting at all.
     virtual bool early_supported() const = 0;
+
+    // Returns whether the probe coverage view is on: colour draws then take the coverage shaders.
+    virtual bool coverage_view() const { return false; }
 
     // ---- The level ----
 
@@ -147,9 +171,14 @@ public:
     // Returns the probe view (probes.glsl's probe_mode): 0 original, 1 combined, 2 indirect,
     // 3 direct, 4 coverage.
     virtual int mode() const = 0;
+    virtual int probe_mode_for_layer(Layer layer, bool all_static_receivers) const = 0;
 
     // Sets the probe view of mode().
     virtual void set_mode(int mode) = 0;
+    virtual void set_review_view(std::optional<int> view) = 0;
+
+    // Overrides coverage for the session. An empty value follows the configured probe view.
+    virtual void set_coverage_view(std::optional<bool> /*shown*/) {}
 
     // Turns probe lighting on or off and sets its multiplier.
     virtual void set_lighting(bool enabled, float multiplier) = 0;
@@ -163,8 +192,11 @@ public:
     // Runtime primary-light override; null restores the verified profile/authored direction.
     virtual void set_sunlight_direction(std::optional<renderer::Vec3> /*direction*/) {}
 
+    // An empty override restores the authored colour and the bake profile's RGB scale.
+    virtual void set_sunlight_colour(std::optional<renderer::Vec3> /*colour*/) {}
+
     // Shows or hides the probe placement overlay.
-    virtual void set_spheres(bool shown) = 0;
+    virtual void set_spheres(bool shown, bool show_invalid) = 0;
 
     // Shows generated ceiling-source markers when the lighting provider supports them.
     virtual void set_area_lights(bool /*shown*/) {}

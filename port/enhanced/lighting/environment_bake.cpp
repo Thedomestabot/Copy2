@@ -9,6 +9,7 @@
 #include <bit>
 #include <cfenv>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 
 #include "common/profiler.h"
@@ -18,6 +19,7 @@
 #include "enhanced/lighting/environment_gi.h"
 #include "enhanced/lighting/environment_placement.h"
 #include "enhanced/lighting/probe_regions.h"
+#include "enhanced/lighting/spatial_placement.h"
 
 namespace openrac::lighting {
 namespace {
@@ -103,6 +105,7 @@ Float3 capture(const Capture& context, Float3 origin, Float3 direction) {
     // Reuse emission texture/vertex modulation with the visible, rather than bake-boosted, colour.
     auto visible = triangle;
     visible.emission = triangle.visible_emission;
+    visible.mesh_emission = false;
     auto result = bake_emission(scene.input, visible, hit.hit.u, hit.hit.v);
 
     for (unsigned c = 0; c < 3; ++c) {
@@ -180,6 +183,69 @@ void capture_parallel(
         throw std::runtime_error(result.error().message);
     }
 }
+
+void append_authored_probe(
+    const EnvironmentProbe& probe, EnvironmentAsset& asset, EnvironmentPlacementReport& report
+) {
+    const auto index = static_cast<unsigned>(asset.probes.size());
+    asset.probes.push_back(probe);
+    asset.influences.push_back({index, probe.frame, probe.minimum, probe.maximum});
+    ++report.unpruned_probes;
+    report.capture_positions.push_back(probe.position);
+    report.capture_bounds.push_back(probe);
+    report.capture_projections.push_back(probe);
+    report.influence_captures.push_back(index);
+}
+
+// Gameplay can use the entire baked field, including open air beyond the render mesh.
+void place_global_probe(
+    const BakeScene& source,
+    std::span<const ProbeVolume> gi,
+    const GlobalEnvironmentProbe& settings,
+    EnvironmentAsset& asset,
+    EnvironmentPlacementReport& report
+) {
+    Float3 minimum = gi.front().grid.origin, maximum = minimum;
+    const auto include = [&](Float3 point) {
+        for (unsigned axis = 0; axis < point.size(); ++axis) {
+            minimum[axis] = std::min(minimum[axis], point[axis]);
+            maximum[axis] = std::max(maximum[axis], point[axis]);
+        }
+    };
+    for (const auto& volume : gi) {
+        const auto& grid = volume.grid;
+        for (unsigned corner = 0; corner < 8; ++corner) {
+            Float3 offset{};
+            for (unsigned axis = 0; axis < offset.size(); ++axis) {
+                if (corner & (1u << axis)) {
+                    offset[axis] = float(grid.dimensions[axis] - 1) * grid.spacing[axis];
+                }
+            }
+            include(add(grid.origin, grid.frame.to_world(offset)));
+        }
+    }
+    for (const auto& triangle : source.triangles) {
+        for (const auto& vertex : triangle.vertices) {
+            include(vertex);
+        }
+    }
+
+    // Keep baked receivers inside the shader's edge fade, even after its receiver offset.
+    constexpr float padding = 2.f;
+    EnvironmentProbe probe;
+    for (unsigned axis = 0; axis < minimum.size(); ++axis) {
+        const float lo = minimum[axis] - padding;
+        const float hi = maximum[axis] + padding;
+        const float origin = settings.origin ? (*settings.origin)[axis] : std::midpoint(lo, hi);
+        probe.minimum[axis] = lo;
+        probe.maximum[axis] = hi;
+        probe.position[axis] = origin;
+        probe.projection_minimum[axis] = std::min(lo, origin - padding);
+        probe.projection_maximum[axis] = std::max(hi, origin + padding);
+    }
+    report.global_capture = static_cast<unsigned>(asset.probes.size());
+    append_authored_probe(probe, asset, report);
+}
 }  // namespace
 
 EnvironmentAsset bake_environment(
@@ -189,7 +255,9 @@ EnvironmentAsset bake_environment(
     std::span<const EnvironmentFloorSample> floors,
     const EnvironmentBakeSettings& options,
     const BakeExecution& execution,
-    EnvironmentPlacementReport* placement
+    EnvironmentPlacementReport* placement,
+    const BakeScene* gameplay_collision,
+    const bake_detail::SpatialPlacement* spatial
 ) {
     const profiling::Zone trace("Bake environment probes");
 
@@ -210,9 +278,17 @@ EnvironmentAsset bake_environment(
         || options.merge_colour_distance > 1) {
         throw std::runtime_error("invalid environment bake settings");
     }
-
+    if (options.authored_volumes.size() + options.global_probe.has_value()
+        > options.maximum_probes) {
+        throw std::runtime_error("authored reflection volumes exceed maximum_probes");
+    }
     const unsigned threads = worker_budget(execution);
-    Scene scene(source, settings.sunlight_direction, threads);
+    // Reflection capture reads visible emission at the hit, using the baked GI separately.
+    Scene scene(
+        source,
+        settings.sunlight_direction,
+        {.threads = threads, .prepare_emission_averages = false}
+    );
     const CaptureGi field(gi);
     EnvironmentAsset asset;
     asset.colour_format = settings.texture_format;
@@ -220,7 +296,47 @@ EnvironmentAsset bake_environment(
     asset.level = gi[0].grid.level;
     asset.scene_hash = gi[0].grid.scene_hash;
     asset.settings_hash = gi[0].grid.settings_hash;
-    asset.probes = place_environment_probes(scene, gi, floors, settings, options, placement);
+    EnvironmentPlacementReport local_report;
+    auto& report = placement ? *placement : local_report;
+    if (options.has_authored_placement()) {
+        for (const auto& volume : options.authored_volumes) {
+            if (volume.level_bounds) {
+                if (volume.origin && !std::ranges::all_of(*volume.origin, [](float value) {
+                        return std::isfinite(value);
+                    })) {
+                    throw std::runtime_error("reflection capture origin must be finite");
+                }
+                place_global_probe(source, gi, {volume.origin}, asset, report);
+                continue;
+            }
+            append_authored_probe(
+                {volume.bounded_origin(), volume.minimum, volume.maximum}, asset, report
+            );
+        }
+        report.authored_volumes = static_cast<unsigned>(options.authored_volumes.size());
+        if (options.global_probe) {
+            place_global_probe(source, gi, *options.global_probe, asset, report);
+        }
+    } else {
+        const auto& collision = gameplay_collision ? *gameplay_collision : source;
+        std::optional<SpatialPlacement> owned;
+        if (!spatial) {
+            owned = build_spatial_placement(
+                collision, floors, settings, gi[0].grid.spacing, 4096, 1024, options, execution
+            );
+            spatial = &*owned;
+        }
+        asset.probes = place_spatial_environment_probes(
+            source, collision, gi, floors, settings, options, *spatial, report, asset.influences
+        );
+        report.surface_coverage = measure_environment_surface_coverage(
+            source, collision, floors, settings, asset.influences, asset.probes, execution
+        );
+    }
+
+    if (asset.probes.empty()) {
+        return asset;
+    }
 
     if (asset.height() > 16384 || asset.width() > 16384
         || std::uint64_t(asset.width()) * asset.height() * 4 > 512ull * 1024 * 1024) {

@@ -217,6 +217,31 @@ const TUNING: &[Tuning] = &[
         words: &[],
         default: "1",
     },
+    Tuning { key: "pad_rumble", label: "Vibration strength", low: 0, high: 200, words: &[], default: "100" },
+    Tuning {
+        key: "pad_rumble_style",
+        label: "Vibration style",
+        low: 0,
+        high: 0,
+        words: &["enhanced", "classic"],
+        default: "enhanced",
+    },
+    Tuning {
+        key: "pad_rumble_triggers",
+        label: "Vibration in the triggers",
+        low: 0,
+        high: 1,
+        words: &[],
+        default: "0",
+    },
+    Tuning {
+        key: "pad_rumble_phone",
+        label: "Vibrate the phone with touch controls",
+        low: 0,
+        high: 1,
+        words: &[],
+        default: "1",
+    },
 ];
 
 /// The players' keys, in the global file only, and their defaults (port/platform/players.h).
@@ -469,7 +494,7 @@ fn read(path: &Path) -> String {
 
 // ---- Values (port/platform/bindings.cpp's read_binding) ----
 
-fn is_key_name(name: &str) -> bool {
+pub(crate) fn is_key_name(name: &str) -> bool {
     crate::plugins::BIND_NAMES.contains(&name) && !name.starts_with("Mouse") && !name.starts_with("Wheel")
 }
 
@@ -755,7 +780,7 @@ pub fn view(data_home: &Path, game: Option<&str>, player: Option<u8>) -> Result<
 
 // ---- Changes ----
 
-fn writable(path: &Path) -> Result<String, String> {
+pub(crate) fn writable(path: &Path) -> Result<String, String> {
     let text = read(path);
     if format_of(&text) > FORMAT {
         return Err(format!("{} was written by a newer OpenRAC; it is left as it is", path.display()));
@@ -763,7 +788,7 @@ fn writable(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-fn write(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     crate::differences::write_settings(path, text)
 }
 

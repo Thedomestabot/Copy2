@@ -2,10 +2,9 @@
 // Copyright (c) 2026 the OpenRAC contributors
 //! Lighting and water preparation status, logs and cache management.
 
-use super::{BAKE_ACTION, NO_BAKER_HERE, SHIPS_BAKER};
+use super::{assemble_bake_mods, BAKE_ACTION, NO_BAKER_HERE, SHIPS_BAKER};
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const STAMP: &str = "openrac-bake.json";
@@ -27,16 +26,42 @@ pub struct BakeStatus {
     pub partial: usize,
 }
 
+/// A file's SHA-256, kept while its size and change time stay the same. The bake status is asked
+/// each time a game's Mods switch or Mods tab shows (Android: every tab change), and hashing the
+/// water and ocean files again each time cost about half a second of CPU on a phone.
 fn sha256(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(format!("{:x}", Sha256::digest(&bytes)))
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Stamp = (u64, Option<std::time::SystemTime>);
+    static KNOWN: Mutex<Option<HashMap<PathBuf, (Stamp, String)>>> = Mutex::new(None);
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (meta.len(), meta.modified().ok());
+    // No change time (a file system without one): always hashed.
+    if stamp.1.is_some() {
+        if let Some((seen, digest)) = KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
+            if *seen == stamp {
+                return Some(digest.clone());
+            }
+        }
+    }
+    let digest = crate::sha256_hex(&std::fs::read(path).ok()?);
+    if stamp.1.is_some() {
+        KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (stamp, digest.clone()));
+    }
+    Some(digest)
 }
 
 /// What `baker` makes of `level` (`--print-profile`):
 /// its digest names the baker in a level's stamp, the same for every build of the same baker.
 /// None when it cannot say. Asked once for each build of the baker and each level's files (a few
 /// tens of milliseconds a level).
-fn baker_profile(baker: &Path, level: &Path) -> Option<String> {
+fn baker_profile(baker: &Path, level: &Path, overrides: Option<&Path>) -> Option<String> {
+    let mut command = crate::detect::quiet(baker);
+    command.arg("--level-dir").arg(level).arg("--print-profile");
+    if let Some(overrides) = overrides {
+        command.arg("--level-overrides").arg(overrides);
+        return printed(command);
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
     type Key = (PathBuf, PathBuf, String);
@@ -46,34 +71,55 @@ fn baker_profile(baker: &Path, level: &Path) -> Option<String> {
         baker.to_path_buf(),
         level.to_path_buf(),
         format!(
-            "{:?} {:?} {:?}",
+            "{:?} {:?} {:?} {}",
             file(baker),
             file(&level.join("probe-bake.json")),
-            file(&level.join("manifest.json"))
+            file(&level.join("manifest.json")),
+            level.join("bake-inputs/gameplay.bin").is_file()
         ),
     );
     if let Some(known) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return known.clone();
     }
-    let said = crate::detect::quiet(baker)
-        .arg("--level-dir")
-        .arg(level)
-        .arg("--print-profile")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let said = printed(command);
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, said.clone());
     said
 }
 
-/// Current native bake stamps must match the resolved transport profile exactly.
-fn made_by(stamp: &Value, profile: &str) -> bool {
-    let digest = format!("{:x}", Sha256::digest(profile.as_bytes()));
-    stamp["version"] == 5 && stamp["baker_profile_sha256"].as_str() == Some(digest.as_str())
+fn printed(mut command: std::process::Command) -> Option<String> {
+    let output = command.output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn verified_bake(baked: &Path, reflections: bool) -> bool {
+/// Current native bake stamps must match the resolved transport profile exactly.
+fn made_by(stamp: &Value, profile: &str) -> bool {
+    let digest = crate::sha256_hex(profile.as_bytes());
+    let storage = serde_json::from_str::<Value>(profile).ok().and_then(|p| p.get("asset_storage").cloned());
+    stamp["version"] == 5
+        && stamp.get("asset_storage") == storage.as_ref()
+        && stamp["baker_profile_sha256"].as_str() == Some(digest.as_str())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReflectionRequirement {
+    Optional,
+    Automatic,
+    Global,
+}
+
+impl ReflectionRequirement {
+    fn from_stamp(stamp: &Value) -> Self {
+        if stamp["profile"]["global_reflection_probe"].is_object() {
+            Self::Global
+        } else if stamp["reflections"] == Value::Bool(true) {
+            Self::Automatic
+        } else {
+            Self::Optional
+        }
+    }
+}
+
+fn verified_bake(baked: &Path, reflections: ReflectionRequirement) -> bool {
     let Some(result) = std::fs::read_to_string(baked.join("bake-result.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -84,16 +130,24 @@ fn verified_bake(baked: &Path, reflections: bool) -> bool {
         return false;
     }
     if result["empty"] == Value::Bool(true) {
-        return true;
+        return reflections != ReflectionRequirement::Global;
     }
     let present = |name: &str| {
         Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name)
             && name.ends_with(".orpg")
             && std::fs::metadata(baked.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
     };
-    let environment_ready = !reflections && result.get("environment").is_none()
-        || result["environment"].as_str() == Some("environment.orpe")
-            && std::fs::metadata(baked.join("environment.orpe")).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let environment_ready = match result.get("environment") {
+        None => match reflections {
+            ReflectionRequirement::Optional => true,
+            ReflectionRequirement::Automatic => result["environment_unavailable"] == Value::Bool(true),
+            ReflectionRequirement::Global => false,
+        },
+        Some(name) => {
+            name.as_str() == Some("environment.orpe")
+                && std::fs::metadata(baked.join("environment.orpe")).is_ok_and(|m| m.is_file() && m.len() > 0)
+        }
+    };
     environment_ready
         && present("sparse.orpg")
         && match result.get("regions") {
@@ -107,21 +161,24 @@ fn prepared_water(level: &Path, manifest: &Path) -> bool {
     let read = |path: &Path| -> Value {
         std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
     };
-    let profile = read(&level.join("probe-bake.json"));
+    let profile_text = std::fs::read_to_string(level.join("probe-bake.json")).unwrap_or_default();
+    let profile: Value = serde_json::from_str(&profile_text).unwrap_or(Value::Null);
     if profile["water_sources"].is_null() {
         return read(manifest)["bake_inputs"]["water"].is_null();
     }
+    // Check the bytes we just parsed so a same-size edit within one filesystem tick is detected.
+    let profile_hash = crate::sha256_hex(profile_text.as_bytes());
     let stamp = read(&level.join("water-bake.json"));
     stamp["version"] == 3
         && stamp["inputs"]["algorithm"] == "native-water-sources-v1"
-        && ["bake-inputs/overlay.bin", "collision.glb", "probe-bake.json"].iter().all(|name| level.join(name).is_file())
+        && stamp["inputs"]["profile"].as_str() == Some(profile_hash.as_str())
+        && ["bake-inputs/overlay.bin", "collision.glb"].iter().all(|name| level.join(name).is_file())
         && ["water.bin", "water.mesh"].iter().enumerate().all(|(i, name)| {
             sha256(&level.join(name)).is_some_and(|digest| stamp["outputs"][i].as_str() == Some(digest.as_str()))
         })
         && [
             ("overlay", "bake-inputs/overlay.bin"),
             ("collision", "collision.glb"),
-            ("profile", "probe-bake.json"),
             ("boundaries", "water-boundaries.json"),
         ]
         .iter()
@@ -162,23 +219,85 @@ fn prepared_ocean(level: &Path) -> bool {
 
 /// The bake status of the levels in `levels` against the bakes in `probes`, made by `baker`.
 pub fn bake_status(levels: &Path, probes: &Path, baker: &Path, profiles: &Path, version: &str) -> BakeStatus {
+    bake_status_with_mods(levels, probes, baker, profiles, version, None)
+}
+
+fn bake_status_with_mods(
+    levels: &Path,
+    probes: &Path,
+    baker: &Path,
+    profiles: &Path,
+    version: &str,
+    mods: Option<&Path>,
+) -> BakeStatus {
+    let game = version.split_once('/').map(|(game, _)| game).unwrap_or(version);
     let version = version.replace('/', "-");
-    bake_status_on(levels, probes, baker, SHIPS_BAKER, &|level| {
-        if lighting_profile_needs_refresh(profiles, &version, level) {
+    bake_status_selected(levels, probes, baker, SHIPS_BAKER, mods, &|level, overrides, stamp| {
+        if tracked_level_file_needs_refresh(
+            profiles,
+            &version,
+            level,
+            "lighting-environments.json",
+            ".lighting-environments.sha256",
+        ) || tracked_level_file_needs_refresh(
+            profiles,
+            &version,
+            level,
+            "structure-hints.json",
+            ".structure-hints.sha256",
+        ) || sha256(&level.join("structure-hints.json")).as_deref() != stamp["structure_hints_sha256"].as_str()
+            || global_probe_default_needs_refresh(profiles, &version, level)
+            || !prepared_emission(level, baker, profiles, game, &version, stamp)
+            || !matches_modded_source(baker, level, overrides, stamp)
+        {
             return None;
         }
-        baker_profile(baker, level)
+        baker_profile(baker, level, overrides)
     })
 }
 
-// Predict the baker's tracked profile refresh without touching the export.
-fn lighting_profile_needs_refresh(profiles: &Path, version: &str, level: &Path) -> bool {
+fn matches_modded_source(baker: &Path, level: &Path, overrides: Option<&Path>, stamp: &Value) -> bool {
+    let Some(overrides) = overrides else {
+        return stamp["modded"] != Value::Bool(true);
+    };
+    if stamp["modded"] != Value::Bool(true) {
+        return false;
+    }
+    let mut command = crate::detect::quiet(baker);
+    command.arg("--print-modded-source").arg(level).arg(overrides);
+    printed(command).is_some_and(|source| stamp["source"].as_str() == Some(source.as_str()))
+}
+
+// Detect added or removed recipes directly. Only an existing recipe needs a baker query.
+fn prepared_emission(level: &Path, baker: &Path, profiles: &Path, game: &str, version: &str, stamp: &Value) -> bool {
+    let previous = stamp["emission_textures_sha256"].as_str();
     let Some(name) = level.file_name() else { return false };
-    let Some(shipped) = sha256(&profiles.join(version).join(name).join("lighting-environments.json")) else {
+    let version = profiles.join(shared_lighting_version(version));
+    let has_recipe = [profiles.join(game), version.join(name), version]
+        .iter()
+        .any(|path| path.join("emission-textures.json").is_file());
+    if !has_recipe || previous.is_none() {
+        return !has_recipe && previous.is_none();
+    }
+    crate::detect::quiet(baker).arg("--print-emission-fingerprint").arg(level).arg(profiles).output().ok().is_some_and(
+        |output| output.status.success() && previous == Some(String::from_utf8_lossy(&output.stdout).trim()),
+    )
+}
+
+// Predict the baker's tracked profile refresh without touching the export.
+fn tracked_level_file_needs_refresh(
+    profiles: &Path,
+    version: &str,
+    level: &Path,
+    filename: &str,
+    ownership: &str,
+) -> bool {
+    let Some(name) = level.file_name() else { return false };
+    let Some(shipped) = sha256(&profiles.join(version).join(name).join(filename)) else {
         return false;
     };
-    let local = level.join("lighting-environments.json");
-    let ownership = level.join(".lighting-environments.sha256");
+    let local = level.join(filename);
+    let ownership = level.join(ownership);
     if !local.exists() {
         return !ownership.is_file();
     }
@@ -187,15 +306,98 @@ fn lighting_profile_needs_refresh(profiles: &Path, version: &str, level: &Path) 
     installed.as_ref().is_some_and(|digest| digest != &shipped && recorded.as_ref() == Some(digest))
 }
 
+fn same_global_probe(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_global_probe(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| same_global_probe(a, b)))
+        }
+        _ => left == right,
+    }
+}
+
+fn shared_lighting_version(version: &str) -> &str {
+    match version {
+        "rac2-pal" | "rac2-ntsc2" => "rac2-ntsc",
+        other => other,
+    }
+}
+
+// Match native source preparation so a changed shipped default invalidates the old bake.
+fn global_probe_default_needs_refresh(profiles: &Path, version: &str, level: &Path) -> bool {
+    let version = shared_lighting_version(version);
+    let read =
+        |path: &Path| std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let Some(id) = read(&level.join("manifest.json")).and_then(|m| m["level"].as_u64()) else {
+        return false;
+    };
+    let name = format!("level_{id:02}");
+    let Some(shipped) = read(&profiles.join(version).join(name).join("probe-bake.json")) else {
+        return false;
+    };
+    let environment = &shipped["environment_probes"];
+    let volumes = environment["authored_volumes"].is_array();
+    let candidate = &environment[if volumes { "authored_volumes" } else { "global_probe" }];
+    let has_default = environment["enabled"] != Value::Bool(false)
+        && (candidate.is_object() || candidate.as_array().is_some_and(|list| !list.is_empty()));
+    let path = level.join("probe-bake.json");
+    let ownership = level.join(".global-reflection-probe");
+    if !path.exists() {
+        return has_default && !ownership.exists();
+    }
+    let Some(local) = read(&path).filter(Value::is_object) else { return false };
+    let current = match local.get("environment_probes") {
+        None => None,
+        Some(Value::Object(settings)) if settings.get("enabled") != Some(&Value::Bool(false)) => {
+            settings.get("authored_volumes").or_else(|| settings.get("global_probe"))
+        }
+        _ => return false,
+    };
+    if ownership.exists() {
+        return current.is_some_and(|probe| {
+            read(&ownership).is_some_and(|installed| same_global_probe(probe, &installed))
+                && (!has_default || !same_global_probe(probe, candidate))
+        });
+    }
+    has_default
+        && current.is_none_or(|probe| {
+            same_global_probe(probe, candidate)
+                || (volumes
+                    && probe.is_object()
+                    && candidate.as_array().is_some_and(|list| {
+                        list.len() == 1
+                            && list[0]["bounds"] == "level"
+                            && same_global_probe(&probe["origin"], &list[0]["origin"])
+                    }))
+        })
+}
+
 /// [`bake_status`] on a computer that gets the baker or not (`ships_baker`, SHIPS_BAKER), with the
 /// baker's profile of a level from `profile`. Without it and without a baker, NO_BAKER_HERE is the
 /// reason whatever the levels: preparing them would not make a bake possible.
+#[cfg(test)]
 fn bake_status_on(
     levels: &Path,
     probes: &Path,
     baker: &Path,
     ships_baker: bool,
-    profile: &dyn Fn(&Path) -> Option<String>,
+    profile: &dyn Fn(&Path, &Value) -> Option<String>,
+) -> BakeStatus {
+    bake_status_selected(levels, probes, baker, ships_baker, None, &|level, _, stamp| profile(level, stamp))
+}
+
+type ReadBakeProfile<'a> = dyn Fn(&Path, Option<&Path>, &Value) -> Option<String> + 'a;
+
+fn bake_status_selected(
+    levels: &Path,
+    probes: &Path,
+    baker: &Path,
+    ships_baker: bool,
+    mods: Option<&Path>,
+    profile: &ReadBakeProfile<'_>,
 ) -> BakeStatus {
     let mut out = BakeStatus::default();
     let has_baker = baker.is_file();
@@ -212,38 +414,73 @@ fn bake_status_on(
         }
         return out;
     };
+    let numbered = |name: &str| {
+        name.strip_prefix("level_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut targets = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let numbered =
-            name.strip_prefix("level_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        let manifest = entry.path().join("manifest.json");
-        if !numbered || !manifest.is_file() {
-            continue;
+        if numbered(&name) && entry.path().join("manifest.json").is_file() {
+            targets.push((name.clone(), name, mods.map(Path::to_path_buf)));
         }
+    }
+    let registry = mods
+        .and_then(|root| std::fs::read_to_string(root.join("destinations.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let destinations = registry.as_ref().and_then(|registry| registry["destinations"].as_array());
+    if let Some((root, destinations)) = mods.zip(destinations) {
+        for destination in destinations {
+            let (Some(id), Some(level)) = (destination["id"].as_str(), destination["level"].as_u64()) else {
+                continue;
+            };
+            if id.is_empty() || !id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+                continue;
+            }
+            let name = format!("level_{level:02}");
+            targets.push((format!("{id}/{name}"), name, Some(root.join("destinations").join(id))));
+        }
+    }
+    for (label, name, mount) in targets {
         out.levels += 1;
-        let baked = probes.join(&name);
+        let level = levels.join(&name);
+        let manifest = level.join("manifest.json");
+        let overrides = mount.as_ref().map(|root| root.join(&name)).filter(|path| path.is_dir());
+        let cache = if let Some(overrides) = &overrides {
+            let mut command = crate::detect::quiet(baker);
+            command.arg("--print-mod-key").arg(overrides);
+            let Some(key) = printed(command).filter(|key| key.parse::<u64>().is_ok()) else {
+                continue;
+            };
+            probes.join("variants").join(key)
+        } else if label != name {
+            // A registered destination cannot fall back to the campaign's bake.
+            continue;
+        } else {
+            probes.to_path_buf()
+        };
+        let baked = cache.join(&name);
         let stamp: Option<Value> =
             std::fs::read_to_string(baked.join(STAMP)).ok().and_then(|t| serde_json::from_str(&t).ok());
         let current = stamp.as_ref().is_some_and(|s| {
             s["manifest_sha256"].as_str() == sha256(&manifest).as_deref()
-                && s["profile_sha256"].as_str() == sha256(&entry.path().join("probe-bake.json")).as_deref()
+                && s["profile_sha256"].as_str() == sha256(&level.join("probe-bake.json")).as_deref()
                 && s["lighting_environments_sha256"].as_str()
-                    == sha256(&entry.path().join("lighting-environments.json")).as_deref()
+                    == sha256(&level.join("lighting-environments.json")).as_deref()
                 && has_baker
-                && verified_bake(&baked, s["reflections"] == Value::Bool(true))
-                && prepared_water(&entry.path(), &manifest)
-                && prepared_ocean(&entry.path())
-                && profile(&entry.path()).is_some_and(|p| made_by(s, &p))
+                && verified_bake(&baked, ReflectionRequirement::from_stamp(s))
+                && prepared_water(&level, &manifest)
+                && prepared_ocean(&level)
+                && profile(&level, overrides.as_deref(), s).is_some_and(|p| made_by(s, &p))
         });
         if current {
             out.ready += 1;
-        } else if probes.join(format!(".{name}.failed")).is_dir()
+        } else if cache.join(format!(".{name}.failed")).is_dir()
             || failures.as_ref().and_then(|r| r["levels"].as_array()).is_some_and(|rows| {
-                rows.iter().any(|row| row["level"].as_str() == Some(name.as_str()) && row["error"].is_string())
+                rows.iter().any(|row| row["level"].as_str() == Some(label.as_str()) && row["error"].is_string())
             })
         {
             out.failed += 1;
-        } else if probes.join(format!(".{name}.partial")).is_dir() {
+        } else if cache.join(format!(".{name}.partial")).is_dir() {
             out.partial += 1;
         }
     }
@@ -298,13 +535,14 @@ fn bake_folders(config: &crate::config::Config, key: &str) -> Result<(PathBuf, P
 
 /// The bake status of a version (`rac1/pal`) from its probe-bake action's folders and baker.
 pub fn version_bake_status(config: &crate::config::Config, key: &str) -> BakeStatus {
-    match bake_folders(config, key) {
-        Ok((levels, probes, baker)) => match config.root() {
-            Ok(root) => bake_status(&levels, &probes, &baker, &root.join("port/enhanced/lighting/profiles"), key),
-            Err(e) => BakeStatus { why: e, ..BakeStatus::default() },
-        },
-        Err(e) => BakeStatus { why: e, ..BakeStatus::default() },
-    }
+    let status = || {
+        let (levels, probes, baker) = bake_folders(config, key)?;
+        let profiles = config.root()?.join("port/enhanced/lighting/profiles");
+        let snapshot = if baker.is_file() && levels.is_dir() { assemble_bake_mods(config, key, false)? } else { None };
+        let mods = snapshot.as_ref().map(|snapshot| snapshot.path());
+        Ok(bake_status_with_mods(&levels, &probes, &baker, &profiles, key, mods.as_deref()))
+    };
+    status().unwrap_or_else(|why| BakeStatus { why, ..BakeStatus::default() })
 }
 
 /// Deletes every bake of a version (`rac1/pal`): the finished levels, the ones a stopped bake left
@@ -322,18 +560,45 @@ fn delete_bake_folder(probes: &Path) -> Result<(), String> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let level = name.trim_start_matches('.');
-        let level = level
-            .strip_suffix(".partial")
-            .or_else(|| level.strip_suffix(".failed"))
-            .or_else(|| level.strip_suffix(".previous"))
-            .unwrap_or(level);
-        let bake = level.strip_prefix("level_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        if !bake && !name.starts_with("bake-all-result.json") && name != "probe-bake.log" && name != "probe-bake.lock" {
+        if name == "variants" && valid_variant_cache(&entry.path()) {
+            continue;
+        }
+        if !is_bake_level(&name)
+            && !name.starts_with("bake-all-result.json")
+            && name != "probe-bake.log"
+            && name != "probe-bake.lock"
+        {
             return Err(format!("{} holds {name}, which is not a bake: nothing was deleted", probes.display()));
         }
     }
     std::fs::remove_dir_all(probes).map_err(|e| format!("could not delete {}: {e}", probes.display()))
+}
+
+fn is_bake_level(name: &str) -> bool {
+    let level = name.trim_start_matches('.');
+    let level = level
+        .strip_suffix(".partial")
+        .or_else(|| level.strip_suffix(".failed"))
+        .or_else(|| level.strip_suffix(".previous"))
+        .unwrap_or(level);
+    level.strip_prefix("level_").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_variant_cache(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|info| info.file_type().is_dir())
+        && std::fs::read_dir(path).is_ok_and(|entries| {
+            entries.into_iter().all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry.file_type().is_ok_and(|ty| ty.is_dir())
+                        && entry.file_name().to_str().is_some_and(|name| name.parse::<u64>().is_ok())
+                        && std::fs::read_dir(entry.path()).is_ok_and(|levels| {
+                            levels.into_iter().all(|level| {
+                                level.is_ok_and(|level| level.file_name().to_str().is_some_and(is_bake_level))
+                            })
+                        })
+                })
+            })
+        })
 }
 
 #[cfg(test)]
@@ -355,12 +620,46 @@ mod tests {
         for text in [r#"{"verified":true}"#, r#"{"verified":false}"#, r#"{"verified":true,"regions":["missing.orpg"]}"#]
         {
             std::fs::write(root.join("bake-result.json"), text).unwrap();
-            assert!(!verified_bake(root, false));
+            assert!(!verified_bake(root, ReflectionRequirement::Optional));
         }
         std::fs::write(root.join("bake-result.json"), r#"{"verified":true,"regions":[]}"#).unwrap();
-        assert!(verified_bake(root, false));
+        assert!(verified_bake(root, ReflectionRequirement::Optional));
         std::fs::write(root.join("sparse.orpg"), "").unwrap();
-        assert!(!verified_bake(root, false));
+        assert!(!verified_bake(root, ReflectionRequirement::Optional));
+    }
+
+    #[test]
+    fn added_or_removed_emission_recipes_make_a_bake_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let profiles = temp.path();
+        let level = profiles.join("level_02");
+        let shipped = profiles.join("rac1-ntsc/level_02");
+        std::fs::create_dir_all(&shipped).unwrap();
+        let recipe = shipped.join("emission-textures.json");
+        let ready =
+            |stamp| prepared_emission(&level, &profiles.join("unused-baker"), profiles, "rac1", "rac1-ntsc", stamp);
+        assert!(ready(&Value::Null));
+        std::fs::write(&recipe, "{}").unwrap();
+        assert!(!ready(&Value::Null));
+        std::fs::remove_file(recipe).unwrap();
+        assert!(!ready(&serde_json::json!({"emission_textures_sha256": "previous"})));
+    }
+
+    #[test]
+    fn pal_emission_uses_the_shared_recipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let profiles = temp.path();
+        let shipped = profiles.join("rac2-ntsc/level_05");
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(shipped.join("emission-textures.json"), "{}").unwrap();
+        assert!(!prepared_emission(
+            &profiles.join("level_05"),
+            &profiles.join("unused-baker"),
+            profiles,
+            "rac2",
+            "rac2-pal",
+            &Value::Null,
+        ));
     }
 
     #[test]
@@ -369,25 +668,36 @@ mod tests {
         let root = temp.path();
         std::fs::write(root.join("sparse.orpg"), "probe bytes").unwrap();
         std::fs::write(root.join("bake-result.json"), r#"{"verified":true,"regions":[]}"#).unwrap();
-        assert!(verified_bake(root, false));
-        assert!(!verified_bake(root, true));
+        assert!(verified_bake(root, ReflectionRequirement::Optional));
+        assert!(!verified_bake(root, ReflectionRequirement::Automatic));
+        std::fs::write(
+            root.join("bake-result.json"),
+            r#"{"verified":true,"regions":[],"environment_unavailable":true}"#,
+        )
+        .unwrap();
+        assert!(verified_bake(root, ReflectionRequirement::Automatic));
+        assert!(!verified_bake(root, ReflectionRequirement::Global));
+        std::fs::write(root.join("bake-result.json"), r#"{"verified":true,"empty":true}"#).unwrap();
+        assert!(verified_bake(root, ReflectionRequirement::Automatic));
+        assert!(!verified_bake(root, ReflectionRequirement::Global));
         std::fs::write(
             root.join("bake-result.json"),
             r#"{"verified":true,"regions":[],"environment":"environment.orpe"}"#,
         )
         .unwrap();
-        assert!(!verified_bake(root, false));
-        assert!(!verified_bake(root, true));
+        assert!(!verified_bake(root, ReflectionRequirement::Optional));
+        assert!(!verified_bake(root, ReflectionRequirement::Automatic));
         std::fs::write(root.join("environment.orpe"), "reflections").unwrap();
-        assert!(verified_bake(root, true));
+        assert!(verified_bake(root, ReflectionRequirement::Automatic));
+        assert!(verified_bake(root, ReflectionRequirement::Global));
         std::fs::write(root.join("environment.orpe"), "").unwrap();
-        assert!(!verified_bake(root, true));
+        assert!(!verified_bake(root, ReflectionRequirement::Automatic));
         std::fs::write(
             root.join("bake-result.json"),
             r#"{"verified":true,"regions":[],"environment":"../other.orpe"}"#,
         )
         .unwrap();
-        assert!(!verified_bake(root, false));
+        assert!(!verified_bake(root, ReflectionRequirement::Optional));
     }
 
     #[test]
@@ -420,7 +730,7 @@ mod tests {
         let profile = "current profile";
         for version in [1, 2, 3, 4] {
             let stamp = serde_json::json!({"version":version,
-                "baker_profile_sha256":format!("{:x}",Sha256::digest(profile.as_bytes()))});
+                "baker_profile_sha256":crate::sha256_hex(profile.as_bytes())});
             assert!(!made_by(&stamp, profile));
         }
     }
@@ -487,7 +797,12 @@ mod tests {
             assert!(!prepared_water(&root, &manifest));
         }
         std::fs::write(root.join("water-bake.json"), stamp.to_string()).unwrap();
-        std::fs::write(root.join("probe-bake.json"), r#"{"water_sources":{"version":2}}"#).unwrap();
+        let profile = root.join("probe-bake.json");
+        let previous_time = std::fs::metadata(&profile).unwrap().modified().unwrap();
+        std::fs::write(&profile, r#"{"water_sources":{"version":2}}"#).unwrap();
+        let profile_file = std::fs::OpenOptions::new().write(true).open(&profile).unwrap();
+        profile_file.set_times(std::fs::FileTimes::new().set_modified(previous_time)).unwrap();
+        drop(profile_file);
         assert!(!prepared_water(&root, &manifest));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -508,10 +823,24 @@ mod tests {
         std::fs::write(baked.join("bake-result.json"), r#"{"verified":true,"regions":[]}"#).unwrap();
         let stamp = serde_json::json!({"version":5,
             "manifest_sha256": sha256(&level.join("manifest.json")), "profile_sha256":null,
-            "baker_profile_sha256":format!("{:x}",Sha256::digest(b"profile"))});
+            "baker_profile_sha256":crate::sha256_hex(b"profile")});
         std::fs::write(baked.join(STAMP), stamp.to_string()).unwrap();
-        let status = || bake_status_on(&levels, &probes, &baker, true, &|_| Some("profile".to_owned()));
+        let status = || bake_status_on(&levels, &probes, &baker, true, &|_, _| Some("profile".to_owned()));
         assert_eq!(status().ready, 1);
+        let mut wrapped_stamp = stamp.clone();
+        wrapped_stamp["asset_storage"] = serde_json::json!("lz4-v1");
+        std::fs::write(baked.join(STAMP), wrapped_stamp.to_string()).unwrap();
+        assert_eq!(status().ready, 0);
+        let compressed_profile = r#"{"asset_storage":"lz4-v1"}"#;
+        wrapped_stamp["baker_profile_sha256"] = serde_json::json!(crate::sha256_hex(compressed_profile.as_bytes()));
+        std::fs::write(baked.join(STAMP), wrapped_stamp.to_string()).unwrap();
+        let compressed_status =
+            || bake_status_on(&levels, &probes, &baker, true, &|_, _| Some(compressed_profile.to_owned()));
+        assert_eq!(compressed_status().ready, 1);
+        wrapped_stamp.as_object_mut().unwrap().remove("asset_storage");
+        std::fs::write(baked.join(STAMP), wrapped_stamp.to_string()).unwrap();
+        assert_eq!(compressed_status().ready, 0);
+        std::fs::write(baked.join(STAMP), stamp.to_string()).unwrap();
         let authoring = level.join("lighting-environments.json");
         std::fs::write(&authoring, "{}").unwrap();
         assert_eq!(status().ready, 0);
@@ -530,6 +859,33 @@ mod tests {
     }
 
     #[test]
+    fn a_ship_destination_counts_separately_from_its_campaign_level() {
+        let root = tempfile::tempdir().unwrap();
+        let levels = root.path().join("levels");
+        let level = levels.join("level_01");
+        let probes = root.path().join("probes");
+        let baked = probes.join("level_01");
+        let mods = root.path().join("mods");
+        let baker = root.path().join("baker");
+        std::fs::create_dir_all(&level).unwrap();
+        std::fs::create_dir_all(&baked).unwrap();
+        std::fs::create_dir_all(mods.join("destinations/test-ship/level_01")).unwrap();
+        std::fs::write(&baker, "baker").unwrap();
+        std::fs::write(level.join("manifest.json"), "{}").unwrap();
+        std::fs::write(baked.join("bake-result.json"), r#"{"verified":true,"empty":true}"#).unwrap();
+        let stamp = serde_json::json!({
+            "version": 5,
+            "manifest_sha256": sha256(&level.join("manifest.json")),
+            "baker_profile_sha256": crate::sha256_hex(b"profile"),
+        });
+        std::fs::write(baked.join(STAMP), stamp.to_string()).unwrap();
+        std::fs::write(mods.join("destinations.json"), r#"{"destinations":[{"id":"test-ship","level":1}]}"#).unwrap();
+        let status =
+            bake_status_selected(&levels, &probes, &baker, true, Some(&mods), &|_, _, _| Some("profile".to_owned()));
+        assert_eq!((status.levels, status.ready), (2, 1));
+    }
+
+    #[test]
     fn lighting_refresh_preserves_edits_and_local_removal() {
         let root = temp("lighting-refresh");
         let level = root.join("level_06");
@@ -539,7 +895,15 @@ mod tests {
         let name = "lighting-environments.json";
         let ownership = level.join(".lighting-environments.sha256");
         std::fs::write(shipped.join(name), "first profile").unwrap();
-        let pending = || lighting_profile_needs_refresh(&root, "rac1-ntsc", &level);
+        let pending = || {
+            tracked_level_file_needs_refresh(
+                &root,
+                "rac1-ntsc",
+                &level,
+                "lighting-environments.json",
+                ".lighting-environments.sha256",
+            )
+        };
         assert!(pending());
         std::fs::copy(shipped.join(name), level.join(name)).unwrap();
         std::fs::write(&ownership, sha256(&level.join(name)).unwrap()).unwrap();
@@ -554,6 +918,48 @@ mod tests {
     }
 
     #[test]
+    fn global_probe_default_refresh_respects_authored_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let level = root.path().join("level_03");
+        let shipped = root.path().join("rac2-ntsc/level_25");
+        std::fs::create_dir_all(&level).unwrap();
+        std::fs::create_dir_all(&shipped).unwrap();
+        std::fs::write(level.join("manifest.json"), r#"{"level":25}"#).unwrap();
+        let profile = level.join("probe-bake.json");
+        std::fs::write(shipped.join("probe-bake.json"), r#"{"version":1,"environment_probes":{"global_probe":{}}}"#)
+            .unwrap();
+        let pending = || global_probe_default_needs_refresh(root.path(), "rac2-pal", &level);
+        assert!(pending());
+        std::fs::write(&profile, r#"{"version":1,"sky_intensity":0.5}"#).unwrap();
+        assert!(pending());
+        for settings in [r#"{"global_probe":null}"#, r#"{"global_probe":{"origin":[1,2,3]}}"#, r#"{"enabled":false}"#] {
+            std::fs::write(&profile, format!(r#"{{"version":1,"environment_probes":{settings}}}"#)).unwrap();
+            assert!(!pending());
+        }
+        let authored = |origin: &str| {
+            std::fs::write(&profile, format!(r#"{{"version":1,"environment_probes":{{"global_probe":{origin}}}}}"#))
+                .unwrap();
+        };
+        authored("{}");
+        assert!(pending());
+        let ownership = level.join(".global-reflection-probe");
+        std::fs::write(&ownership, "{}").unwrap();
+        assert!(!pending());
+        std::fs::write(
+            shipped.join("probe-bake.json"),
+            r#"{"version":1,"environment_probes":{"global_probe":{"origin":[1,2,3]}}}"#,
+        )
+        .unwrap();
+        assert!(pending());
+        authored(r#"{"origin":[1,2,3]}"#);
+        assert!(!pending());
+        std::fs::write(&ownership, r#"{"origin":[1.0,2.0,3.0]}"#).unwrap();
+        assert!(!pending());
+        std::fs::write(shipped.join("probe-bake.json"), r#"{"version":1}"#).unwrap();
+        assert!(pending());
+    }
+
+    #[test]
     fn a_level_counts_as_ready_while_its_export_and_baker_are_the_bakes() {
         let root = temp("bake");
         let (levels, probes, baker) = (root.join("levels"), root.join("probes"), root.join("baker"));
@@ -563,7 +969,7 @@ mod tests {
         }
         std::fs::create_dir_all(levels.join("textures")).unwrap();
         // The fake baker's profile is its file's text.
-        let profile = |_: &Path| std::fs::read_to_string(root.join("baker")).ok();
+        let profile = |_: &Path, _: &Value| std::fs::read_to_string(root.join("baker")).ok();
         let status = || bake_status_on(&levels, &probes, &baker, true, &profile);
         let none = status();
         assert_eq!((none.available, none.levels, none.ready), (false, 3, 0));
@@ -575,8 +981,8 @@ mod tests {
             std::fs::write(dir.join("bake-result.json"), r#"{"verified":true,"regions":[]}"#).unwrap();
             let text = serde_json::json!({
                 "version": 5,
-                "manifest_sha256": format!("{:x}", Sha256::digest(manifest.as_bytes())),
-                "baker_profile_sha256": format!("{:x}", Sha256::digest(b"baker")),
+                "manifest_sha256": crate::sha256_hex(manifest.as_bytes()),
+                "baker_profile_sha256": crate::sha256_hex(b"baker"),
             });
             std::fs::write(dir.join(STAMP), text.to_string()).unwrap();
         };
@@ -598,7 +1004,7 @@ mod tests {
         std::fs::write(&baker, "another baker").unwrap();
         assert_eq!(status().ready, 0);
         // Another build of the same baker (its file differs, its profile does not): kept.
-        let same = |_: &Path| Some("baker".to_string());
+        let same = |_: &Path, _: &Value| Some("baker".to_string());
         assert_eq!(bake_status_on(&levels, &probes, &baker, true, &same).ready, 1);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -610,6 +1016,11 @@ mod tests {
         for dir in ["level_00", ".level_01.partial", ".level_02.failed", ".level_03.previous"] {
             std::fs::create_dir_all(probes.join(dir)).unwrap();
         }
+        let variants = probes.join("variants/123");
+        std::fs::create_dir_all(variants.join("level_00")).unwrap();
+        std::fs::write(variants.join("notes.txt"), "keep me").unwrap();
+        assert!(delete_bake_folder(&probes).is_err());
+        std::fs::remove_file(variants.join("notes.txt")).unwrap();
         std::fs::write(probes.join("bake-all-result.json"), "{}").unwrap();
         std::fs::write(probes.join("probe-bake.log"), "diagnostic").unwrap();
         std::fs::write(probes.join("probe-bake.lock"), "0").unwrap();
@@ -635,19 +1046,19 @@ mod tests {
                 std::fs::create_dir_all(levels.join("level_00")).unwrap();
                 std::fs::write(levels.join("level_00").join("manifest.json"), "level_00").unwrap();
             }
-            let here = bake_status_on(&levels, &probes, &baker, false, &|_| None);
+            let here = bake_status_on(&levels, &probes, &baker, false, &|_, _| None);
             assert!(!here.available && here.no_baker_here, "{here:?}");
             assert_eq!(here.why, NO_BAKER_HERE);
             assert_eq!(here.levels, usize::from(ready));
             // Elsewhere the existing reasons are kept.
-            let elsewhere = bake_status_on(&levels, &probes, &baker, true, &|_| None);
+            let elsewhere = bake_status_on(&levels, &probes, &baker, true, &|_, _| None);
             assert!(!elsewhere.available && !elsewhere.no_baker_here);
             let why = if ready { "this build of the game has no probe baker" } else { "the levels are not ready yet" };
             assert_eq!(elsewhere.why, why);
         }
         // A baker that is there anyway (built by hand) is used.
         std::fs::write(&baker, "baker").unwrap();
-        let built = bake_status_on(&levels, &probes, &baker, false, &|_| None);
+        let built = bake_status_on(&levels, &probes, &baker, false, &|_, _| None);
         assert!(built.available && !built.no_baker_here && built.why.is_empty(), "{built:?}");
         let _ = std::fs::remove_dir_all(&root);
     }

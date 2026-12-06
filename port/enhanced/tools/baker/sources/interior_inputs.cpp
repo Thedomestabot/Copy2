@@ -22,14 +22,9 @@
 
 namespace openrac::lighting {
 namespace {
-// Converts the editor's collision-surface colour convention to walkable support.
-bool water_vertex(const scene::Vertex& vertex) {
-    // The collision exporter encodes water as linear RGB from (0.2, 0.45, 1).
-    const std::array<float, 3> water{std::pow(.2f, 2.2f), std::pow(.45f, 2.2f), 1};
-
-    for (std::size_t channel = 0; channel < water.size(); ++channel) {
-        // Match the established exported-colour tolerance, independent of authored normals.
-        if (std::abs(vertex.colour[channel] - water[channel]) >= 1e-5f) {
+bool surface_colour(const scene::Vertex& vertex, const std::array<float, 3>& colour) {
+    for (std::size_t channel = 0; channel < colour.size(); ++channel) {
+        if (std::abs(vertex.colour[channel] - colour[channel]) >= 1e-5f) {
             return false;
         }
     }
@@ -39,8 +34,12 @@ bool water_vertex(const scene::Vertex& vertex) {
 
 // Copies one world-space collision triangle with its existing water/support classification.
 interiors::Triangle collision_triangle(const scene::LevelData& mesh, std::size_t first) {
+    // Linear vertex colours emitted by extractor/collision.py for surface IDs 0 and 6.
+    static const std::array<float, 3> water{std::pow(.2f, 2.2f), std::pow(.45f, 2.2f), 1};
+    constexpr std::array<float, 3> ship_pass_through{.11858777f, .89328889f, .02589750f};
     interiors::Triangle triangle;
-    bool water = true;
+    bool is_water = true;
+    bool is_ship_pass_through = true;
 
     // Collision primitives contain three indexed corners per triangle.
     for (std::size_t corner = 0; corner < triangle.vertices.size(); ++corner) {
@@ -58,10 +57,12 @@ interiors::Triangle collision_triangle(const scene::LevelData& mesh, std::size_t
         std::copy_n(
             vertex.position, triangle.vertices[corner].size(), triangle.vertices[corner].begin()
         );
-        water = water && water_vertex(vertex);
+        is_water = is_water && surface_colour(vertex, water);
+        is_ship_pass_through = is_ship_pass_through && surface_colour(vertex, ship_pass_through);
     }
 
-    triangle.support = !water;
+    triangle.support = !is_water;
+    triangle.ship_pass_through = is_ship_pass_through;
     return triangle;
 }
 
@@ -245,13 +246,27 @@ Result<std::string> bake_source_identity(const std::filesystem::path& path) {
     }
 }
 
+std::filesystem::path bake_input(
+    const std::filesystem::path& original, const std::filesystem::path& overrides
+) {
+    if (!overrides.empty()) {
+        const auto edited = overrides / "bake-inputs" / original.filename();
+        if (std::filesystem::is_regular_file(edited)) {
+            return edited;
+        }
+    }
+    return original;
+}
+
 Result<std::string> interior_source_identity(
-    const std::filesystem::path& level, const std::filesystem::path& gameplay
+    const std::filesystem::path& level,
+    const std::filesystem::path& gameplay,
+    const std::filesystem::path& overrides
 ) {
     try {
         assets::disc::Sha256 hash;
         bake_json::hash_file(hash, gameplay);
-        bake_json::hash_file(hash, level / "collision.glb");
+        bake_json::hash_file(hash, bake_input(level / "collision.glb", overrides));
         return assets::disc::to_hex(hash.finish());
     } catch (const std::exception& error) {
         return unexpected(Error{error.what()});
@@ -259,17 +274,19 @@ Result<std::string> interior_source_identity(
 }
 
 Result<std::vector<interiors::Triangle>> load_coverage_collision(
-    const std::filesystem::path& level
+    const std::filesystem::path& level, const std::filesystem::path& overrides
 ) {
     try {
-        return read_collision(level / "collision.glb");
+        return read_collision(bake_input(level / "collision.glb", overrides));
     } catch (const std::exception& error) {
         return unexpected(Error{error.what()});
     }
 }
 
 Result<InteriorInput> load_interior_input(
-    const std::filesystem::path& level, const std::filesystem::path& gameplay
+    const std::filesystem::path& level,
+    const std::filesystem::path& gameplay,
+    const std::filesystem::path& overrides
 ) {
     try {
         json::Value manifest;
@@ -281,15 +298,15 @@ Result<InteriorInput> load_interior_input(
         }
 
         // This adapter reads the environment transitions of the validated gameplay schemas: RAC1's
-        // (PAL and NTSC) and RAC2's (assets/world/gameplay.cpp places its transitions).
+        // (PAL and NTSC), RAC2's and RAC3's (assets/world/gameplay.cpp places their transitions).
         if (!bake_identity_supported(manifest["game"].string(), manifest["version"].string())
             || !manifest["level"].is_number() || manifest["level"].number() < 0
-            || manifest["level"].number() > (manifest["game"].string() == "rac2" ? 30 : 18)
+            || manifest["level"].number() > highest_level(manifest["game"].string())
             || std::floor(manifest["level"].number()) != manifest["level"].number()) {
             return unexpected(Error{"unsupported interior level identity"});
         }
 
-        auto source = interior_source_identity(level, gameplay);
+        auto source = interior_source_identity(level, gameplay, overrides);
 
         if (!source) {
             return unexpected(source.error());
@@ -299,9 +316,13 @@ Result<InteriorInput> load_interior_input(
         input.game = manifest["game"].string() + "-" + manifest["version"].string();
         input.level = static_cast<int>(manifest["level"].number(-1));
         input.source_sha256 = *source;
-        input.triangles = read_collision(level / "collision.glb");
+        input.triangles = read_collision(bake_input(level / "collision.glb", overrides));
+        const auto& game = manifest["game"].string();
         input.transitions = read_transitions(
-            gameplay, manifest["game"].string() == "rac2" ? assets::Game::Rac2 : assets::Game::Rac1
+            gameplay,
+            game == "rac3"   ? assets::Game::Rac3
+            : game == "rac2" ? assets::Game::Rac2
+                             : assets::Game::Rac1
         );
         return input;
     } catch (const std::exception& error) {

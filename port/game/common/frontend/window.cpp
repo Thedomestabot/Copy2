@@ -19,23 +19,36 @@
 #include "common/log.h"
 #include "debug_overlay.h"
 #include "frontend.h"
+#include "frontend/shortcuts.h"
 #include "game/common/frontend/state.h"
-#include "renderer/gl.h"
+#include "program/program.h"
+#include "renderer/gl/gl.h"
 #include "settings.h"
 
 namespace openrac::frontend {
 
 namespace {
 
-// A window the player sizes: never on Android or iOS, where the game covers the screen whatever
-// the settings say (Window::set_display_mode).
+// A window the player sizes: never on Android, where the game covers the screen whatever the
+// settings say (Window::set_display_mode).
 bool windowed() {
-#if defined(__ANDROID__) || defined(OPENRAC_IOS)
+#if defined(__ANDROID__)
     return false;
 #else
     return g->display_mode == settings::DisplayMode::Windowed;
 #endif
 }
+
+// Whether the window's renderer supports HDR output.
+bool renderer_has_hdr() {
+    return g->window->gl_api() == platform::GlApi::Vulkan;
+}
+
+#if defined(__APPLE__)
+constexpr const char* kHdrRenderer = "Metal";
+#else
+constexpr const char* kHdrRenderer = "Vulkan";
+#endif
 
 // The window's own events, which the game never sees: the window moved to another display or its
 // display changed mode (the refresh rate is read again), it was sized (the size is kept for the
@@ -62,6 +75,10 @@ void window_event(const SDL_Event& event) {
         case SDL_EVENT_WINDOW_FOCUS_LOST:
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
             g->muted = event.type == SDL_EVENT_WINDOW_FOCUS_LOST;
+            break;
+        // Back from the background (a phone's app switch): the sound device starts fresh.
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            program::reopen_sound();
             break;
         // The display's HDR turned on or off, or another display: HDR output follows (On).
         case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
@@ -111,7 +128,7 @@ void apply_settings() {
     }
     if (wanted_swap() != g->swap_asked) {
         g->swap_asked = wanted_swap();
-        g->swap = g->window->set_swap_interval(g->swap_asked);
+        run_graphics([] { g->swap = g->window->set_swap_interval(g->swap_asked); });
         pacing.last_swap = {};
     }
     g->window->set_low_latency(s.low_latency_frames);
@@ -129,12 +146,14 @@ void apply_hdr() {
     constexpr bool prefer_scrgb = false;
 #endif
     const hdr::Output wanted = hdr::wanted_output(s.hdr, display, prefer_scrgb);
-    const hdr::Levels levels = hdr::resolve_levels(s.hdr_paper_white, s.hdr_peak, display);
+    hdr::Levels levels = hdr::resolve_levels(s.hdr_paper_white, s.hdr_peak, display);
+    levels.look =
+        hdr::look_from_percent(s.hdr_highlights, s.hdr_sdr_hue, s.hdr_sdr_chroma, s.hdr_blowout);
     // Said once: HDR asked for where it cannot be had.
     static bool said = false;
     if (s.hdr != hdr::Mode::Off && !said) {
-        if (g->window->gl_api() != platform::GlApi::Vulkan) {
-            log::info("HDR output needs the Vulkan renderer; the picture stays SDR");
+        if (!renderer_has_hdr()) {
+            log::info("HDR output needs {}; the picture stays SDR", kHdrRenderer);
             said = true;
         } else if (!g->hdr_at_start) {
             log::info("HDR output was off at start; it takes effect at the next start");
@@ -168,8 +187,8 @@ std::string hdr_status() {
     std::string sent = shown == hdr::Output::Sdr ? std::string("Sending SDR")
                                                  : std::format("Sending {}", hdr::name(shown));
     if (settings::get().hdr != hdr::Mode::Off) {
-        if (g->window->gl_api() != platform::GlApi::Vulkan) {
-            sent += " (HDR needs the Vulkan renderer)";
+        if (!renderer_has_hdr()) {
+            sent += std::format(" (HDR needs {})", kHdrRenderer);
         } else if (!g->hdr_at_start) {
             sent += " (HDR from the next start)";
         } else if (shown == hdr::Output::Sdr && !g->window->hdr_offered()) {
@@ -179,20 +198,35 @@ std::string hdr_status() {
     return sent + "; " + screen + ".";
 }
 
-// The window's own keys: F11 and Alt+Return change between fullscreen and the window, F9 and F10
-// turn the port's volume down and up a tenth, F2 shows or hides the frame counter,
-// and F4 toggles enhanced graphics. True when the event was one of them.
+// The window's own keys (frontend/shortcuts.h, changed in Controls, Hotkeys): full screen and
+// the window, the port's volume down and up a tenth, the frame counter, the texture pack shown or
+// hidden to compare it with the game's, and enhanced graphics; none of them while a mod greys its
+// option out (option_off).
+// True when the event was one of them.
 bool window_key(const SDL_Event& event) {
     window_event(event);
     if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) {
         return false;
     }
-    if (event.key.key == SDLK_F2) {  // the frame counter, as the Video options' row
+    using debug_overlay::option_off;
+    using shortcuts::hit;
+    using SId = shortcuts::Id;
+    if (hit(SId::TexturePack, event.key)) {
+        debug_overlay::toggle_texture_pack();
+        return true;
+    }
+    if (hit(SId::FrameCounter, event.key)) {  // the frame counter, as the Video options' row
+        if (option_off(menu::Id::FrameCounter)) {
+            return true;
+        }
         settings::step_frame_counter(1);
         settings::save();
         return true;
     }
-    if (event.key.key == SDLK_F4 && gl::enhanced_rendering_available()) {
+    if (hit(SId::EnhancedGraphics, event.key) && gl::enhanced_rendering_available()) {
+        if (option_off(menu::Id::EnhancedGraphics)) {
+            return true;
+        }
         if (!enhanced_graphics_available()) {
             debug_overlay::notify({
                 .id = "enhanced",
@@ -209,21 +243,27 @@ bool window_key(const SDL_Event& event) {
         log::info("enhanced graphics {}", graphics.enhanced_graphics ? "on" : "off");
         return true;
     }
-    if (event.key.key == SDLK_F9 || event.key.key == SDLK_F10) {
-        settings::set_volume(settings::get().volume + (event.key.key == SDLK_F10 ? 10 : -10));
+    const bool louder = hit(SId::VolumeUp, event.key);
+    if (louder || hit(SId::VolumeDown, event.key)) {
+        if (option_off(menu::Id::Volume)) {
+            return true;
+        }
+        settings::set_volume(settings::get().volume + (louder ? 10 : -10));
         settings::save();
         log::info("volume {}", settings::get().volume);
         return true;
     }
-    const bool alt_return = (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER)
-                            && (event.key.mod & SDL_KMOD_ALT) != 0;
-    if (event.key.key != SDLK_F11 && !alt_return) {
+    if (!hit(SId::FullScreen, event.key)) {
         return false;
+    }
+    if (option_off(menu::Id::FullScreen) || option_off(menu::Id::DisplayMode)) {
+        return true;
     }
     // Between the window and borderless full screen.
     settings::Settings& s = settings::get();
-    s.display_mode = s.display_mode == settings::DisplayMode::Windowed ? settings::DisplayMode::Borderless
-                                                                       : settings::DisplayMode::Windowed;
+    s.display_mode = s.display_mode == settings::DisplayMode::Windowed
+                         ? settings::DisplayMode::Borderless
+                         : settings::DisplayMode::Windowed;
     settings::save();
     apply_settings();
     return true;

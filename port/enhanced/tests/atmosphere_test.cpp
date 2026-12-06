@@ -7,18 +7,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <numbers>
 #include <string_view>
 
 #include "common/profiler.h"
 #include "common/stats.h"
 #include "enhanced/renderer/atmosphere.h"
 #include "enhanced/viewer/scene_lighting.h"
-#include "renderer/framebuffer.h"
-#include "renderer/gl.h"
-#include "renderer/render_opt.h"
+#include "renderer/gl/framebuffer.h"
+#include "renderer/gl/gl.h"
+#include "renderer/settings/render_opt.h"
 #include "renderer_shaders.h"
 #include "scene/level_renderer.h"
 #include "tests/check.h"
+#include "tests/graph_fixture.h"
 #include "tests/renderer_gl_context.h"
 #ifdef OPENRAC_VULKAN
 #include "renderer/vulkan/vkgl.h"
@@ -31,7 +33,7 @@ PFN_glGetIntegerv actual_get_integer = nullptr;
 
 void OPENRAC_GLAPI small_texel_buffer_limit(GLenum name, GLint* value) {
     if (name == GL_MAX_TEXTURE_BUFFER_SIZE) {
-        *value = 128;
+        *value = 8192;
     } else {
         actual_get_integer(name, value);
     }
@@ -49,24 +51,27 @@ int main(int argc, char** argv) {
     if (profile && !profiling::wait_for_connection(std::chrono::seconds(15))) {
         return 1;
     }
-    const auto low = renderer::volumetric_grid(renderer::VolumetricQuality::Low, 1920, 1080);
     const auto medium = renderer::volumetric_grid(renderer::VolumetricQuality::Medium, 1920, 1080);
     const auto high = renderer::volumetric_grid(renderer::VolumetricQuality::High, 1920, 1080);
-    CHECK(low.width == 30 && low.height == 17 && low.slices == 24);
-    CHECK(medium.width == 60 && medium.height == 34 && medium.slices == 48);
-    CHECK(high.width == 120 && high.height == 68 && high.slices == 96);
-    const auto cap = renderer::volumetric_grid(renderer::VolumetricQuality::High, 16384, 16384);
-    CHECK(cap.width == 160 && cap.height == 90 && cap.slices == 96);
+    CHECK(medium.width == 120 && medium.height == 68 && medium.slices == 96);
+    CHECK(high.width == 160 && high.height == 90 && high.slices == 120);
+    const auto medium_cap =
+        renderer::volumetric_grid(renderer::VolumetricQuality::Medium, 16384, 16384);
+    const auto high_cap =
+        renderer::volumetric_grid(renderer::VolumetricQuality::High, 16384, 16384);
+    CHECK(medium_cap.width == 160 && medium_cap.height == 90 && medium_cap.slices == 96);
+    CHECK(high_cap.width == 176 && high_cap.height == 99 && high_cap.slices == 120);
     CHECK(renderer::volumetric_grid(renderer::VolumetricQuality::Off, 1920, 1080).slices == 0);
     CHECK(renderer::volumetric_grid(renderer::VolumetricQuality::High, 0, 1080).slices == 0);
     enhanced::AtmosphereSettings options;
     options.height_density = std::numeric_limits<float>::quiet_NaN();
+    options.depth_falloff = std::numeric_limits<float>::infinity();
     options.anisotropy = 9;
     options.volumes[0].centre_radius[3] = -1;
     enhanced::set_atmosphere_settings(options);
     const auto safe = enhanced::atmosphere_settings();
     CHECK(
-        safe.height_density == 0 && safe.anisotropy == .8f
+        safe.height_density == 0 && safe.depth_falloff == 0 && safe.anisotropy == .8f
         && safe.volumes[0].centre_radius[3] == .01f
     );
     enhanced::set_atmosphere_settings({});
@@ -82,7 +87,7 @@ int main(int argc, char** argv) {
         return test::result();
     }
     enhanced::Atmosphere atmosphere;
-    atmosphere.load();
+    atmosphere.load({});
     scene::LevelScene scene;
     renderer::FrameInput input;
     input.camera.view = renderer::identity();
@@ -127,7 +132,7 @@ void main(){
         glBindVertexArray(vao);
         for (int c = 0; c < 4; ++c) {
             glUniform1i(read.uniform("test_channel"), c);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
             std::array<std::uint8_t, 4> pixel{};
             glReadPixels(
                 target.width / 2, target.height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data()
@@ -144,6 +149,22 @@ void main(){
     options.distance = 100;
     const std::array<float, 4> colour{.4f, .5f, .6f, 1};
     const std::array<float, 4> fog{-255.f / (100.f * 1024.f), 255, 0, 255};
+    {
+        auto defaults = options;
+        defaults.quality = renderer::VolumetricQuality::Medium;
+        const auto level_profile = std::make_shared<const enhanced::AtmosphereSettings>(defaults);
+        atmosphere.load({}, level_profile);
+        CHECK(atmosphere.wanted(renderer::VolumetricQuality::Off));
+        atmosphere.prepare(scene, input, target, colour, fog, true);
+        CHECK(std::abs(sample(37.f, false)[3] - .63f) < .012f);
+        defaults.quality = renderer::VolumetricQuality::Off;
+        enhanced::set_atmosphere_settings(defaults, level_profile);
+        CHECK(!atmosphere.wanted(renderer::VolumetricQuality::High));
+        CHECK(!enhanced::atmosphere_settings().quality);
+        enhanced::reset_atmosphere_settings();
+        CHECK(atmosphere.wanted(renderer::VolumetricQuality::Off));
+        atmosphere.load({});
+    }
     // Authored haze alone follows the original transmission curve, without 8-bit F stepping.
     enhanced::set_atmosphere_settings(options);
     // On a small device, High must retain original fog instead of sampling a truncated view.
@@ -154,30 +175,13 @@ void main(){
     glGetIntegerv = actual_get_integer;
     CHECK(sample(37.f, 2)[0] == .2f);
     // Lowering the tier must recover immediately; the failed request is not sticky.
-    input.volumetric_quality = renderer::VolumetricQuality::Low;
+    input.volumetric_quality = renderer::VolumetricQuality::Medium;
     glGetIntegerv = small_texel_buffer_limit;
     atmosphere.prepare(scene, input, target, colour, fog, true);
     glGetIntegerv = actual_get_integer;
     CHECK(sample(37.f, 2)[0] != .2f);
-    input.volumetric_quality = renderer::VolumetricQuality::Medium;
-    atmosphere.prepare(scene, input, target, colour, fog, true);
-    // The variants and the shared program agree to rounding, not bit for bit: the device's
-    // compiler orders the folded and unfolded arithmetic its own way (NVIDIA: up to 10 ulps).
-    const auto same = [](const std::array<float, 4>& a, const std::array<float, 4>& b) {
-        bool close = true;
-        for (std::size_t c = 0; c < a.size(); ++c) {
-            close = close && std::abs(a[c] - b[c]) <= 1e-6f;
-        }
-        return close;
-    };
     for (float depth : {0.f, .01f, 3.3f, 37.f, 80.f}) {
         const auto actual = sample(depth, false);
-        renderer::render_opt::set(renderer::render_opt::Opt::ShaderVariants, false);
-        atmosphere.prepare(scene, input, target, colour, fog, true);
-        CHECK(same(sample(depth, false), actual));
-        renderer::render_opt::set(renderer::render_opt::Opt::ShaderVariants, true);
-        atmosphere.prepare(scene, input, target, colour, fog, true);
-        CHECK(same(sample(depth, false), actual));
         const float expected = 1 - depth / 100;
         CHECK(std::abs(actual[3] - expected) < .012f);
         for (int c = 0; c < 3; ++c) {
@@ -186,6 +190,61 @@ void main(){
         const auto sky = sample(depth, true);
         CHECK(sky[3] == 1 && sky[0] == 0 && sky[1] == 0 && sky[2] == 0);
     }
+    // The sky tint has the same transmission as authored haze and falls back when absent.
+    const auto authored = sample(37.f, false);
+    const auto authored_options = options;
+    options.skybox_colour = true;
+    enhanced::set_atmosphere_settings(options);
+    atmosphere.prepare(scene, input, target, colour, fog, true);
+    CHECK(sample(37.f, false) == authored);
+    renderer::Rgba8Image panorama(4, 1);
+    panorama.pixels = {255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255};
+    atmosphere.load(panorama);
+    for (int sign : {1, -1}) {
+        input.camera.view = renderer::look_along({0, 0, 0}, {float(sign), 0, 0}, {0, 0, 1});
+        atmosphere.prepare(scene, input, target, colour, fog, true);
+        const auto tinted = sample(37.f, false);
+        const int channel = sign > 0 ? 0 : 2;
+        CHECK(std::abs(tinted[3] - authored[3]) < 2e-5f);
+        CHECK(std::abs(tinted[channel] - (1 - tinted[3])) < 2e-5f);
+        CHECK(std::abs(tinted[2 - channel]) < 2e-5f && std::abs(tinted[1]) < 2e-5f);
+    }
+    options.height_density = .02f;
+    options.height_falloff = 0;
+    enhanced::set_atmosphere_settings(options);
+    atmosphere.prepare(scene, input, target, colour, fog, true);
+    const auto sky_fog = sample(37.f, true);
+    CHECK(std::abs(sky_fog[3] - std::exp(-.02f * 37.f)) < 2e-5f);
+    CHECK(std::abs(sky_fog[2] - (1 - sky_fog[3])) < 2e-5f);
+    CHECK(std::abs(sky_fog[0]) < 2e-5f && std::abs(sky_fog[1]) < 2e-5f);
+
+    // A single blue texel reaches the next row and wraps across the longitude seam.
+    renderer::Rgba8Image point_sky(64, 32);
+    for (std::size_t at = 0; at < point_sky.pixels.size(); at += 4) {
+        point_sky.pixels[at] = 128;
+    }
+    point_sky.pixels[(15 * 64 + 63) * 4 + 2] = 255;
+    atmosphere.load(point_sky);
+    const float longitude = std::numbers::pi_v<float> / 64;
+    const float polar = std::numbers::pi_v<float> * 16.5f / 32;
+    input.camera.view = renderer::look_along(
+        {0, 0, 0},
+        {std::sin(longitude) * std::sin(polar),
+         std::cos(longitude) * std::sin(polar),
+         std::cos(polar)},
+        {0, 0, 1}
+    );
+    atmosphere.prepare(scene, input, target, colour, fog, true);
+    const auto blurred = sample(37.f, true);
+    CHECK(std::abs(blurred[2] / (1 - blurred[3]) - .059f) < .005f);
+    CHECK(std::abs(blurred[0] / (1 - blurred[3]) - 128.f / 255.f) < .001f);
+
+    input.camera.view = renderer::identity();
+    options = authored_options;
+    enhanced::set_atmosphere_settings(options);
+    atmosphere.prepare(scene, input, target, colour, fog, true);
+    CHECK(sample(37.f, false) == authored);
+
     // Homogeneous height fog + authored haze multiply transmission; their source is integrated once.
     options.height_density = .02f;
     options.height_falloff = 0;
@@ -200,6 +259,21 @@ void main(){
             CHECK(std::abs(combined[c] - colour[c] * (1 - combined[3])) < 3e-5f);
         }
     }
+    options.depth_falloff = 4;
+    enhanced::set_atmosphere_settings(options);
+    atmosphere.prepare(scene, input, target, colour, fog, true);
+    const float decay = options.depth_falloff / options.distance;
+    for (float depth : {1.2f, 37.f, 80.f}) {
+        const auto combined = sample(depth, false), height_fog = sample(depth, true);
+        const float optical_depth = options.height_density * (1 - std::exp(-decay * depth)) / decay;
+        CHECK(std::abs(height_fog[3] - std::exp(-optical_depth)) < 3e-4f);
+        const float without_falloff = (1 - depth / 100) * std::exp(-options.height_density * depth);
+        CHECK(combined[3] > without_falloff && combined[3] < height_fog[3]);
+    }
+    options.depth_falloff = 0;
+    enhanced::set_atmosphere_settings(options);
+    atmosphere.prepare(scene, input, target, colour, fog, true);
+
     // Sky composition applies fog-only transport once and preserves destination alpha.
     glBindFramebuffer(GL_FRAMEBUFFER, frame.id());
     glViewport(0, 0, target.width, target.height);
@@ -313,9 +387,9 @@ void main(){
     // Switching quality updates both allocation size and the consumer's slice mapping.
     for (auto quality :
          {renderer::VolumetricQuality::High,
-          renderer::VolumetricQuality::Low,
+          renderer::VolumetricQuality::Medium,
           renderer::VolumetricQuality::Off,
-          renderer::VolumetricQuality::Medium}) {
+          renderer::VolumetricQuality::High}) {
         input.volumetric_quality = quality;
         atmosphere.prepare(scene, input, target, colour, fog, true);
         if (quality == renderer::VolumetricQuality::Off) {
@@ -400,20 +474,16 @@ void main(){
             reference_sky.use();
             atmosphere.bind(reference_sky);
             glBindVertexArray(vao);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
+            openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
             glBindVertexArray(0);
             glDisable(GL_BLEND);
             glDepthMask(GL_TRUE);
             glEnable(GL_DEPTH_TEST);
         };
         const std::array qualities{
-            renderer::VolumetricQuality::Low,
-            renderer::VolumetricQuality::Medium,
-            renderer::VolumetricQuality::High
+            renderer::VolumetricQuality::Medium, renderer::VolumetricQuality::High
         };
-        const std::array names{
-            "atmosphere benchmark low", "atmosphere benchmark medium", "atmosphere benchmark high"
-        };
+        const std::array names{"atmosphere benchmark medium", "atmosphere benchmark high"};
         for (std::size_t tier = 0; tier < qualities.size(); ++tier) {
             input.volumetric_quality = qualities[tier];
             for (int iteration = 0; iteration < 600; ++iteration) {
@@ -429,7 +499,7 @@ void main(){
                     glDisable(GL_BLEND);
                     {
                         const stats::Scope lookup("atmosphere surface lookup", stats::kGpu);
-                        glDrawArrays(GL_TRIANGLES, 0, 3);
+                        openrac::test::graph_draw(glDrawArrays, GL_TRIANGLES, 0, 3);
                     }
                     // Alternate order to avoid giving either path a consistent cache advantage.
                     if (iteration % 2 == 0) {

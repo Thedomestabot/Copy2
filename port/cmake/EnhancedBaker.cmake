@@ -3,6 +3,26 @@
 # This executable uses only the viewer's CPU level loader; it never opens a
 # window or creates a graphics context. Embree stays out of viewer/game targets.
 if(OPENRAC_PROBE_BAKER)
+  set(baker_dir "${CMAKE_CURRENT_SOURCE_DIR}/enhanced/tools/baker")
+  set(debug_preview_html "${baker_dir}/debug_preview.html")
+  set(debug_preview_css "${baker_dir}/preview/layout.css")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${debug_preview_html}" "${debug_preview_css}")
+  file(READ "${debug_preview_html}" OPENRAC_DEBUG_PREVIEW_HTML)
+  file(READ "${debug_preview_css}" preview_style)
+  string(REPLACE "__PREVIEW_STYLE__" "${preview_style}"
+    OPENRAC_DEBUG_PREVIEW_HTML "${OPENRAC_DEBUG_PREVIEW_HTML}")
+  set(debug_preview_scripts "")
+  foreach(name IN ITEMS hint_profile hint_fit hint_handles hint_editor structure_editor reflection_editor)
+    set(preview_script "${baker_dir}/preview/${name}.js")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${preview_script}")
+    file(READ "${preview_script}" preview_source)
+    string(APPEND debug_preview_scripts "${preview_source}\n")
+  endforeach()
+  string(REPLACE "__GI_HINTS_SCRIPT__" "${debug_preview_scripts}"
+    OPENRAC_DEBUG_PREVIEW_HTML "${OPENRAC_DEBUG_PREVIEW_HTML}")
+  configure_file(enhanced/tools/baker/output/debug_preview_html.h.in
+    generated/debug_preview_html.h @ONLY)
   add_executable(openrac-enhanced-baker
     # Entry points and batch execution.
     enhanced/tools/baker/batch.cpp
@@ -25,13 +45,19 @@ if(OPENRAC_PROBE_BAKER)
     # Sources.
     enhanced/tools/baker/sources/emission_audit.cpp
     enhanced/tools/baker/sources/emission_catalog.cpp
+    enhanced/tools/baker/sources/emission_migration.cpp
     enhanced/tools/baker/sources/emission_prepare.cpp
+    enhanced/tools/baker/sources/emission_review.cpp
+    enhanced/tools/baker/sources/emission_textures.cpp
     enhanced/tools/baker/sources/interior_inputs.cpp
     enhanced/tools/baker/sources/interior_prepare.cpp
     enhanced/tools/baker/sources/interior_sources.cpp
     enhanced/tools/baker/sources/interior_stage.cpp
     # Planning.
     enhanced/tools/baker/planning/automatic_plan.cpp
+    enhanced/tools/baker/planning/batch_grids.cpp
+    enhanced/tools/baker/planning/coverage_hints.cpp
+    enhanced/tools/baker/planning/structure_hints.cpp
     enhanced/tools/baker/planning/coverage_stage.cpp
     enhanced/tools/baker/planning/final_plan.cpp
     enhanced/tools/baker/planning/floor_matching.cpp
@@ -44,9 +70,16 @@ if(OPENRAC_PROBE_BAKER)
     enhanced/tools/baker/planning/region_plan_report.cpp
     enhanced/tools/baker/planning/region_refine.cpp
     enhanced/tools/baker/planning/region_seeds.cpp
+    enhanced/tools/baker/planning/surface_apron.cpp
     # Output.
+    enhanced/tools/baker/output/gi_hint_report.cpp
+    enhanced/tools/baker/output/gi_support_audit.cpp
+    enhanced/tools/baker/output/structure_placement_report.cpp
     enhanced/tools/baker/output/batch_output.cpp
     enhanced/tools/baker/output/batch_registration.cpp
+    enhanced/tools/baker/output/debug_preview.cpp
+    enhanced/tools/baker/output/debug_medial.cpp
+    enhanced/tools/baker/output/debug_spatial.cpp
     enhanced/tools/baker/output/density_stage.cpp
     enhanced/tools/baker/output/environment_stage.cpp
     enhanced/tools/baker/output/environment_water_inputs.cpp
@@ -66,13 +99,15 @@ if(OPENRAC_PROBE_BAKER)
     enhanced/tools/water/water_source_strips.cpp
     enhanced/tools/water/water_source_tiles.cpp
   )
+  target_include_directories(openrac-enhanced-baker PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
   target_link_libraries(openrac-enhanced-baker PRIVATE openrac_probe_scene openrac_probe_bake
-    openrac_interior_inference openrac_assets_world)
+    openrac_interior_inference openrac_assets_world embree)
   if(OPENRAC_VULKAN)
     target_link_libraries(openrac-enhanced-baker PRIVATE openrac_vulkan openrac_platform openrac_sdl3)
     target_compile_definitions(openrac-enhanced-baker PRIVATE OPENRAC_VULKAN=1)
   endif()
   openrac_warnings(openrac-enhanced-baker)
+  openrac_windows_version_info(openrac-enhanced-baker "OpenRAC Enhanced graphics baker")
   if(Python3_FOUND AND NOT ANDROID)
     add_test(NAME enhanced_water_sources COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/enhanced/tools/baker/test_water_sources.py"

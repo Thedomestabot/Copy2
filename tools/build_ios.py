@@ -9,8 +9,9 @@ data.
                              [--identity SHA1] [--profile FILE] [--bundle-id ID]
                              [--setup] [--ipa FILE]
 
-GAME is one of the port's games (port/game/<id>/hostgen.json), rac1-ntsc when
-none is named. The steps:
+GAME is one of the port's games (port/game/<id>/hostgen.json), rac2-ntsc2 when
+none is named (Going Commando v2.00; rac2-ntsc for v1.01, rac2-pal for PAL,
+rac1-ntsc for Ratchet & Clank). The steps:
 
   1. MoltenVK (Apache-2.0), Vulkan on Metal: the release's static
      MoltenVK.xcframework (MoltenVK-all.tar, a fixed version checked against
@@ -41,7 +42,7 @@ Apple ID's team works too: make any app for the device in Xcode once and its
 wildcard or exact profile is there.
 
 --setup puts Python in the game (BeeWare's Python-Apple-support, a fixed
-release checked against its SHA-256, unless OPENRAC_PYTHON_XCFRAMEWORK names
+release checked against its SHA-256, unless OPENRAC_IOS_PYTHON_XCFRAMEWORK names
 a Python.xcframework), with the extractor's scripts: on its first start the
 game asks for the player's disc image and makes its data folder on the device
 (port/game/common/program/ios_setup.mm), so the app holds nothing of the game.
@@ -73,7 +74,7 @@ from openrac_common import digest, paths, proc
 ROOT = paths.repo_root()
 PORT = ROOT / "port"
 BUILD = ROOT / "build/ios"
-DEFAULT_GAME = "rac1-ntsc"
+DEFAULT_GAME = "rac2-ntsc2"
 # MoltenVK's release (https://github.com/KhronosGroup/MoltenVK/releases): the archive with the
 # static library for both the device and the simulator.
 MOLTENVK_VERSION = "1.4.2"
@@ -248,6 +249,7 @@ def configure_and_build(game: str, preset: str, framework: Path, disc: Path | No
                         python: Path | None = None) -> Path:
     # Each setting given every time, empty when not wanted: the build folder's cache keeps the last.
     defines = [f"-DPython3_EXECUTABLE={sys.executable}", f"-DOPENRAC_MOLTENVK_XCFRAMEWORK={framework}",
+               f"-DOPENRAC_IOS_GAME={game}",
                f"-DOPENRAC_{game.upper().replace('-', '_')}_RETAIL_IMAGE={disc or ''}",
                f"-DOPENRAC_IOS_PYTHON_XCFRAMEWORK={python or ''}"]
     if sign is not None:
@@ -257,6 +259,8 @@ def configure_and_build(game: str, preset: str, framework: Path, disc: Path | No
     if bundle_id is not None:
         defines.append(f"-DOPENRAC_IOS_BUNDLE_ID={bundle_id}")
     env = dict(os.environ, OPENRAC_MOLTENVK_XCFRAMEWORK=str(framework))
+    if disc is None:
+        env.setdefault("OPENRAC_HOSTGEN_NO_DISC", "1")
     proc.run(["cmake", "--preset", preset, *defines], cwd=PORT, env=env, echo=True)
     proc.run(["cmake", "--build", PORT / "build" / preset, "--target", f"openrac-{game}"], cwd=PORT, env=env,
              echo=True)

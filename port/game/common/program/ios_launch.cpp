@@ -5,14 +5,14 @@
 // The app's Documents folder, which the Files app and the Finder show (UIFileSharingEnabled), is
 // where the player puts what the extractor made:
 //
-//   Documents/data/iso_data/<game>/<serial>, disc.iso   the game's data folder (--data)
-//   Documents/data/port/<version>/                      the levels
-//   Documents/args.txt                                  more arguments, one a line ("--level 3",
-//                                                       an option and its value); a line
-//                                                       "env NAME=value" sets a variable instead
-//   Documents/data.aar                                  an Apple Archive of data folder entries,
-//                                                       unpacked into Documents/data at the next
-//                                                       start and then deleted
+//   Documents/data/iso_data/<game>/<serial>, sectors.tsv   the game's data folder (--data)
+//   Documents/data/port/<version>/                         the levels
+//   Documents/args.txt                                     more arguments, one a line ("--level 3",
+//                                                          an option and its value); a line
+//                                                          "env NAME=value" sets a variable instead
+//   Documents/data.aar                                     an Apple Archive of data folder entries,
+//                                                          unpacked into Documents/data at the next
+//                                                          start and then deleted
 //
 // The archive is how tools/build_ios.py --device sends the levels: a device takes files one
 // request at a time, and the levels are thousands of small ones; one file goes at the network's

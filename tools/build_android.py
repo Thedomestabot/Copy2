@@ -5,9 +5,9 @@ Builds OpenRAC for Android: the launcher's APK with the games in it
 
   python3 tools/build_android.py [GAME ...] [--release] [--keep-symbols] [--no-apk]
 
-GAME is one of the port's games (port/game/<id>/hostgen.json), rac1-pal,
-rac1-ntsc and rac2-ntsc when none is named. A game whose code is still partly
-in assembly (Going Commando: hostgen.json "asm" "interface") is built without
+GAME is one of the port's games (port/game/<id>/hostgen.json): rac1-pal,
+rac1-ntsc, rac1-pal1, rac1-jp and Going Commando's three discs (rac2-ntsc, rac2-pal,
+rac2-ntsc2) when none is named. A game whose code is still partly in assembly (hostgen.json "asm" "interface"; none now) is built without
 the disc, calling those functions through slots; the APK carries what the
 device needs to build them from the player's disc when it is set up
 (tools/asm_part.py): its kit, and Clang and lld (Zig's static AArch64 build,
@@ -18,7 +18,8 @@ downloaded at a fixed version and checked against its SHA-256). The steps:
      checked against its SHA-256, into build/android/
   2. the port with the NDK (port's android-arm64 preset): for each game
      libopenrac-GAME.so (the game's activity loads it) and
-     libopenrac-GAME-cli.so (its windowless checks), SDL3, libadrenotools'
+     libopenrac-GAME-cli.so (its windowless checks), libopenrac-shaders.so
+     (the Vulkan shaders, one copy every game loads), SDL3, libadrenotools'
      hooks and libopenrac-python.so; and Enhanced graphics' probe baker,
      libopenrac-enhanced-baker.so, with Embree
      (the version and SHA-256 tools/build_port.py pins) built by the NDK into build/android/embree
@@ -64,7 +65,7 @@ LAUNCHER = ROOT / "launcher"
 APP = LAUNCHER / "src-tauri/gen/android/app"
 BUILD = ROOT / "build/android"
 PORT_BUILD = PORT / "build/android-arm64"
-DEFAULT_GAMES = ("rac1-pal", "rac1-ntsc", "rac2-ntsc")
+DEFAULT_GAMES = ("rac1-pal", "rac1-ntsc", "rac1-pal1", "rac1-jp", "rac2-ntsc", "rac2-pal", "rac2-ntsc2")
 # Clang and lld for the device, to build a game's part from the player's disc (tools/asm_part.py):
 # Zig's official static AArch64 Linux build (MIT), one program with Clang and lld of LLVM 19.1.7
 # in it ("zig clang", "zig ld.lld"), downloaded instead of built. The host's build of the same
@@ -76,6 +77,8 @@ ZIG_FILES = {
 }
 # The APK's library it is, as the launcher's tools find it (OPENRAC_NATIVE_LIBRARY_DIR).
 PART_TOOL = "libopenrac-zig.so"
+# The shader package every game library links (port/cmake/ShaderCompiler.cmake).
+SHADERS = "libopenrac-shaders.so"
 ANDROID_API = 29
 
 # Chaquopy's CPython for Android (https://github.com/chaquo/chaquopy, MIT): the interpreter as a
@@ -159,7 +162,7 @@ def embree_android_options(ndk: Path) -> dict[str, str]:
         "ANDROID_PLATFORM": "android-28",
         "ANDROID_STL": "c++_shared",
         "CMAKE_BUILD_TYPE": "Release",
-        **desktop.embree_options("aarch64"),
+        **desktop.embree_options("aarch64", windows=False),
     }
 
 
@@ -177,6 +180,13 @@ def build_embree(ndk: Path) -> Path:
         pass
     # The source build_port fetched and checked, shared with the desktop's build.
     source = desktop.fetch_embree(desktop.EMBREE_DIR)
+    if os.name == "nt":
+        # Embree takes "/" for a full path when its target is not Windows, which fails on a Windows
+        # host. The install prefix gives the same relative path.
+        package = source / "common/cmake/package.cmake"
+        package.write_bytes(package.read_bytes().replace(
+            b'"/${EMBREE_CMAKECONFIG_DIR}" "/"',
+            b'"${CMAKE_INSTALL_PREFIX}/${EMBREE_CMAKECONFIG_DIR}" "${CMAKE_INSTALL_PREFIX}"'))
     work = EMBREE_ANDROID / "build"
     for folder in (work, install):
         shutil.rmtree(folder, ignore_errors=True)
@@ -286,6 +296,8 @@ def collect_libraries(games: list[str], ndk: Path, python_target: Path, keep_sym
     wanted = [PORT_BUILD / f"libopenrac-{g}.so" for g in games]
     wanted += [PORT_BUILD / f"libopenrac-{g}-cli.so" for g in games]
     wanted.append(PORT_BUILD / "libopenrac-python.so")
+    # The Vulkan shaders every game library loads: once in the APK, not once per game.
+    wanted.append(PORT_BUILD / SHADERS)
     if baker:
         wanted.extend(PORT_BUILD / f"lib{tool}.so" for tool in BAKE_TOOLS)
     for name in ("SDL3", *ADRENOTOOLS_HOOKS):
@@ -298,7 +310,9 @@ def collect_libraries(games: list[str], ndk: Path, python_target: Path, keep_sym
         sys.exit(f"{ndk} has no libc++_shared.so for aarch64")
     wanted.append(runtime[0])
     wanted += sorted((python_target / "jniLibs/arm64-v8a").glob("*.so"))
-    strip = sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-strip"))
+    # llvm-strip.exe on a Windows host
+    strip = sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-strip")) + \
+        sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-strip.exe"))
     names = []
     for path in wanted:
         if not path.is_file():

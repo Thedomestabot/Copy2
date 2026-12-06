@@ -7,14 +7,15 @@
 // data folder from it with the desktop's own scripts, in the Python linked into the program
 // (ios/python.sh put it and the scripts in the bundle):
 //
-//   tools/extractor.py IMAGE --game <game> --proj-path data --extract --boot-only
-//       iso_data/<game>/: SYSTEM.CNF, the boot executable, disc.iso (the image, linked when it is
-//       on the same volume as the data folder, as it is in Documents, else copied)
-//   editor/extract.py port data/iso_data/<game>/disc.iso data/port/<version> --anywhere --replace
+//   tools/extractor.py IMAGE --game <game> --proj-path data --extract
+//       iso_data/<game>/: SYSTEM.CNF, the boot executable, lumps/, sectors.tsv, disc.iso (the
+//       image, linked when it is on the same volume as the data folder, as it is in Documents,
+//       else copied)
+//   extractor/extract.py port data/iso_data/<game>/disc.iso data/port/<version> --anywhere --replace
 //       the levels, one at a time (an app starts no process: extract.py's worker_pool)
 //
 // as the desktop launcher runs them (launcher/actions.json). The image is a .iso in the app's
-// Documents folder (the Files app's On My iPhone → the game, or the Finder) or one the document
+// Documents folder (the Files app's On My iPhone -> the game, or the Finder) or one the document
 // picker opens (or OPENRAC_IOS_SETUP_IMAGE names, which starts it at once). The scripts' output
 // goes to Documents/data/setup.log.
 
@@ -42,11 +43,12 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// The data folder holds the game: the boot files, and every level (extract.py writes its
-// levels-<format>.json stamp last).
+// The data folder holds the game: the boot files and sector map, and every level (extract.py writes
+// its levels-<format>.json stamp last).
 bool ready(const fs::path& data) {
     std::error_code error;
-    if (!fs::is_regular_file(data / "iso_data" / OPENRAC_IOS_GAME / "SYSTEM.CNF", error)) {
+    if (!fs::is_regular_file(data / "iso_data" / OPENRAC_IOS_GAME / "SYSTEM.CNF", error)
+        || !fs::is_regular_file(data / "iso_data" / OPENRAC_IOS_GAME / "sectors.tsv", error)) {
         return false;
     }
     for (const fs::directory_entry& entry :
@@ -81,7 +83,7 @@ def run(path, argv):
 def setup():
     os.chdir(DATA)
     code = run(SCRIPTS + "/tools/extractor.py", ["extractor.py", IMAGE, "--game", GAME,
-               "--proj-path", DATA, "--extract", "--boot-only"])
+               "--proj-path", DATA, "--extract"])
     if code != 0:
         return code
     with open(os.path.join(DATA, "iso_data", GAME, "buildinfo.json")) as f:
@@ -90,7 +92,7 @@ def setup():
         print(f"setup-error: this disc is {', '.join(map(str, builds))}; this app plays {GAME}/{VERSION}")
         return 2
     disc = os.path.join(DATA, "iso_data", GAME, "disc.iso")
-    return run(SCRIPTS + "/editor/extract.py", ["extract.py", "port", disc,
+    return run(SCRIPTS + "/extractor/extract.py", ["extract.py", "port", disc,
                os.path.join(DATA, "port", VERSION), "--anywhere", "--replace", "--jobs", "1"])
 
 status = setup()
@@ -123,7 +125,7 @@ bool start_python(const fs::path& bundle) {
         config.module_search_paths_set = 1;
         bool ok = !stdlib.empty()
                   && !PyStatus_Exception(PyConfig_SetBytesString(&config, &config.home, home.c_str()));
-        for (const fs::path& path : {stdlib, stdlib / "lib-dynload", scripts / "editor", scripts / "tools"}) {
+        for (const fs::path& path : {stdlib, stdlib / "lib-dynload", scripts / "extractor", scripts / "tools"}) {
             wchar_t* wide = ok ? Py_DecodeLocale(path.c_str(), nullptr) : nullptr;
             ok = wide != nullptr
                  && !PyStatus_Exception(PyWideStringList_Append(&config.module_search_paths, wide));
@@ -291,7 +293,7 @@ struct Run {
     UIStackView* stack = [[UIStackView alloc]
         initWithArrangedSubviews:@[ title, self.message, self.status, self.progress, buttons ]];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.alignment = UIStackViewAlignmentLeading;
+    stack.alignment = UILayoutConstraintAxisLeading;
     stack.spacing = 16;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     UIScrollView* scroll = [[UIScrollView alloc] init];
@@ -354,7 +356,7 @@ struct Run {
     UIApplication.sharedApplication.idleTimerDisabled = NO;
     self.message.text =
         @"OpenRAC needs your own copy of the game: a disc image (.iso) of " @OPENRAC_GAME_TITLE
-        @", made from your disc. It is set up once, here on the device: that takes about 5 GB and "
+        @", made from your disc. It is set up once, here on the device: that takes up to 9 GB and "
         @"up to half an hour. Put the .iso in Files → On My iPhone → " @OPENRAC_GAME_TITLE
         @" (or copy it there from a computer with the Finder), or choose it from anywhere in Files.";
     self.status.text = reason;

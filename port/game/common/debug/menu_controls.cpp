@@ -23,9 +23,14 @@
 #include "controls_store.h"
 #include "debug/menu_ui.h"
 #include "frontend.h"
+#include "frontend/shortcuts.h"
+#include "game/common/profile.h"
+#include "mods.h"
+#include "openrac/game_host.h"
 #include "platform/bindings.h"
 #include "platform/input.h"
 #include "platform/players.h"
+#include "platform/shortcut_keys.h"
 #include "settings.h"
 
 namespace openrac::frontend::debug_overlay {
@@ -683,6 +688,62 @@ void menu_open_panel() {
     }
 }
 
+// Whether a key of `id` is another shortcut's too.
+bool shortcut_clash(shortcuts::Id id) {
+    const std::vector<platform::ShortcutKey> mine = shortcuts::keys(id);
+    for (const shortcuts::Shortcut& other : shortcuts::all()) {
+        if (other.id == id) {
+            continue;
+        }
+        for (const platform::ShortcutKey& k : shortcuts::keys(other.id)) {
+            if (std::find(mine.begin(), mine.end(), k) != mine.end()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The port's shortcuts (frontend/shortcuts.h), by section: a row each, pressed to take the next
+// key pressed (debug_overlay.cpp's event, shortcut_capture).
+void shortcuts_panel() {
+    const Id id = Id::Shortcuts;
+    std::string_view section;
+    bool changed = false;
+    for (const shortcuts::Shortcut& sc : shortcuts::all()) {
+        if (section != sc.section) {
+            section = sc.section;
+            line(std::string(section), ui().dim);
+        }
+        const int index = static_cast<int>(sc.id);
+        const bool waiting = s.shortcut_capture == index;
+        const std::string label = shortcuts::label(sc.id);
+        const std::string value =
+            waiting ? std::format("press a key (Esc keeps {}, Delete: none)", label) : label;
+        if (value_row(sc.name, value, waiting || shortcut_clash(sc.id) ? ui().amber : 0)) {
+            s.shortcut_capture = waiting ? -1 : index;
+        }
+        note_hover(static_cast<int>(id));
+        changed = changed
+                  || platform::shortcut_text(shortcuts::keys(sc.id))
+                         != platform::shortcut_text(platform::parse_shortcut(sc.defaults));
+    }
+    if (changed && sub_row("Hotkeys back to the defaults", ui().soft)) {
+        for (const shortcuts::Shortcut& sc : shortcuts::all()) {
+            shortcuts::reset(sc.id);
+        }
+    }
+    note_hover(static_cast<int>(id));
+}
+
+// Whether the controller vibrates in this game at all: the game drives its motors (its profile's
+// has_rumble), or a loaded mod does (openrac_api.set_motors), and then the vibration settings
+// apply to the mod's rumble. A mod may also turn Vibration on itself (openrac_api.menu_option_set).
+bool game_has_rumble() {
+    return host::game_profile(openrac_game.id).has_rumble() || mods::any_mod_motors()
+           || mods::menu_option(menu::option_name(Id::RumbleStrength)) == OPENRAC_MENU_OPTION_ON;
+}
+
 }  // namespace
 
 ControlsRow controls_row(Id id) {
@@ -720,6 +781,27 @@ ControlsRow controls_row(Id id) {
             break;
         case Id::PadBackground:
             r.on = tuning.background;
+            break;
+        case Id::RumbleStrength:
+            r.enabled = game_has_rumble();
+            r.value = !r.enabled                    ? std::string("Not in this game")
+                      : tuning.rumble.strength == 0 ? std::string("Off")
+                                                    : std::format("{}%", tuning.rumble.strength);
+            r.can_lower = tuning.rumble.strength > 0;
+            r.can_raise = tuning.rumble.strength < 200;
+            break;
+        case Id::RumbleStyle:
+            r.enabled = game_has_rumble();
+            r.value =
+                tuning.rumble.style == platform::RumbleStyle::Classic ? "Classic" : "Enhanced";
+            break;
+        case Id::RumbleTriggers:
+            r.enabled = game_has_rumble();
+            r.on = tuning.rumble.triggers;
+            break;
+        case Id::RumblePhone:
+            r.enabled = game_has_rumble();
+            r.on = tuning.rumble.phone;
             break;
         case Id::ControlsReset:
             r.label = w.confirm_reset ? std::string("Press again to reset")
@@ -778,6 +860,34 @@ void controls_act(Id id, int by) {
                 store->set(scope(), key_for("pad_background"), tuning.background ? "0" : "1");
             }
             break;
+        case Id::RumbleStrength:
+            if (writable(*store)) {
+                // In tens: off, 10% .. 200%.
+                const int strength = std::clamp(tuning.rumble.strength + 10 * by, 0, 200);
+                store->set(scope(), key_for("pad_rumble"), std::to_string(strength));
+            }
+            break;
+        case Id::RumbleStyle:
+            if (writable(*store)) {
+                store->set(
+                    scope(),
+                    key_for("pad_rumble_style"),
+                    tuning.rumble.style == platform::RumbleStyle::Classic ? "enhanced" : "classic"
+                );
+            }
+            break;
+        case Id::RumbleTriggers:
+            if (writable(*store)) {
+                store->set(
+                    scope(), key_for("pad_rumble_triggers"), tuning.rumble.triggers ? "0" : "1"
+                );
+            }
+            break;
+        case Id::RumblePhone:
+            if (writable(*store)) {
+                store->set(scope(), key_for("pad_rumble_phone"), tuning.rumble.phone ? "0" : "1");
+            }
+            break;
         case Id::PlayersReset:
             if (!store->file(Scope::Global).read_only()) {
                 store->erase(Scope::Global, platform::player_key(0));
@@ -801,6 +911,10 @@ void controls_act(Id id, int by) {
 }
 
 void draw_controls_panel(Id id) {
+    if (id == Id::FilePlaces) {
+        file_places_panel();
+        return;
+    }
     controls::Store* store = controls_store();
     platform::Input* input = frontend::input();
     if (store == nullptr || input == nullptr) {
@@ -831,6 +945,12 @@ void draw_controls_panel(Id id) {
         case Id::MenuOpen:
             menu_open_panel();
             break;
+        case Id::Shortcuts:
+            shortcuts_panel();
+            break;
+        case Id::KeyboardMouse:
+            keyboard_mouse_panel();
+            break;
         default:
             break;
     }
@@ -851,6 +971,7 @@ void controls_frame() {
         }
         w.confirm_reset = false;
         s.menu_key_capture = false;
+        s.shortcut_capture = -1;
         s.menu_button_capture = false;
         return;
     }

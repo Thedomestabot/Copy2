@@ -10,6 +10,8 @@
 
 #include "common/env.h"
 #include "common/log.h"
+#include "frontend.h"
+#include "frontend/shortcuts.h"
 #include "openrac/game_host.h"
 #include "openrac/guest.h"
 #include "options_menu.h"
@@ -237,10 +239,15 @@ renderer::ui::Canvas make_picture(const openrac_front_end& fe) {
         const char* name = fe.level_names[i] != nullptr ? fe.level_names[i] : "-";
         p.draw_text(20, y, number + "  " + name, sel ? kSelected : kText);
     }
-#if defined(__ANDROID__) || defined(OPENRAC_IOS)
+#if defined(__ANDROID__)
     p.draw_text(10, p.height() - 12, "X START   TRIANGLE CLOSE", kHint);  // no keyboard to name
 #else
-    p.draw_text(10, p.height() - 12, "X/RETURN START   TRIANGLE/F1 CLOSE", kHint);
+    p.draw_text(
+        10,
+        p.height() - 12,
+        "X/RETURN START   TRIANGLE/" + shortcuts::label(shortcuts::Id::LevelSelect) + " CLOSE",
+        kHint
+    );
 #endif
     return p;
 }
@@ -259,7 +266,8 @@ bool event(const SDL_Event& e, int loaded_overlay) {
     const SDL_Keycode key = e.key.key;
 
     if (!s.open) {
-        if (key == SDLK_F1 && available(loaded_overlay) && !s.launched) {
+        if (shortcuts::hit(shortcuts::Id::LevelSelect, e.key) && available(loaded_overlay)
+            && !s.launched) {
             s.open = true;
             return true;
         }
@@ -267,8 +275,11 @@ bool event(const SDL_Event& e, int loaded_overlay) {
         return false;
     }
 
+    if (shortcuts::hit(shortcuts::Id::LevelSelect, e.key)) {
+        s.open = false;
+        return true;
+    }
     switch (key) {
-        case SDLK_F1:
         case SDLK_BACKSPACE:
             s.open = false;
             return true;
@@ -418,7 +429,7 @@ void draw(unsigned framebuffer, int width, int height) {
     const int w = static_cast<int>(static_cast<float>(p.width()) * sx);
     const int h = static_cast<int>(static_cast<float>(p.height()) * sy);
     const renderer::ui::PictureRect centred{(width - w) / 2, (height - h) / 2, w, h};
-    s.blit.draw(framebuffer, {p.pixels(), p.width(), p.height()}, centred);
+    run_graphics([&] { s.blit.draw(framebuffer, {p.pixels(), p.width(), p.height()}, centred); });
 }
 
 void release() {

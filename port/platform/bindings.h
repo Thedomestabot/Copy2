@@ -35,6 +35,7 @@
 #include <SDL3/SDL.h>
 
 #include "platform/pad.h"
+#include "platform/rumble.h"
 
 namespace openrac::platform {
 
@@ -54,7 +55,11 @@ struct Binding {
     // Kind::PadAxis: the direction, -1 (left or up) or +1 (right or down).
     int sign = 0;
 
-    bool operator==(const Binding&) const = default;
+    // MSVC STL 14.51/14.52 tries to vectorize defaulted comparisons of these 12-byte objects
+    // with Clang (microsoft/STL#6294). Explicit equality also keeps PadChord out of that path.
+    constexpr bool operator==(const Binding& other) const noexcept {
+        return kind == other.kind && value == other.value && sign == other.sign;
+    }
 };
 
 // `name` as the settings file writes it ("KeyW", "PadSouth"); Kind::None for one no table has.
@@ -141,6 +146,8 @@ struct PadTuning {
     // The controllers count while another window has the keyboard (the game alt-tabbed or
     // minimised). Off by default: a pad used elsewhere does not play the game behind it.
     bool background = false;
+    // How the game's rumble is played on this player's controller (rumble.h).
+    RumbleTuning rumble;
 
     bool operator==(const PadTuning&) const = default;
 };

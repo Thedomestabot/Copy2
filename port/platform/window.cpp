@@ -259,6 +259,9 @@ Platform::Platform(unsigned subsystems) {
     SDL_InitFlags flags = 0;
     if ((subsystems & kVideo) != 0) {
         flags |= SDL_INIT_VIDEO;
+#if defined(OPENRAC_IOS)
+        SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
 #if defined(__linux__) || defined(__FreeBSD__)
         // On Wayland, allow tearing / immediate presentation when vsync is disabled.
         SDL_SetHint("SDL_VIDEO_WAYLAND_ALLOW_TEARING", "1");
@@ -273,7 +276,10 @@ Platform::Platform(unsigned subsystems) {
         // ...and the controller still plays it. The keyboard counts only while the window has the
         // focus (Input::update), so typing elsewhere never moves Ratchet.
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-#if !defined(__ANDROID__)
+#if defined(OPENRAC_IOS)
+        // UIKit's GameController backend handles paired controllers without scanning Bluetooth.
+        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
+#elif !defined(__ANDROID__)
         // A Steam Controller (2015 or 2026) is read by SDL's own driver, so it plays a game started
         // outside Steam as a gamepad. An SDL_JOYSTICK_HIDAPI_STEAM=0 in the environment still wins.
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
@@ -282,6 +288,12 @@ Platform::Platform(unsigned subsystems) {
     if ((subsystems & kAudio) != 0) {
         flags |= SDL_INIT_AUDIO;
     }
+    // The captured mouse as the hardware moves it (docs/port/KEYBOARD_MOUSE.md): the device's own
+    // counts, with no pointer acceleration or speed of the system's on them (Windows' raw input,
+    // X11's raw XInput2 values, Wayland's unaccelerated motion). These are SDL's defaults, said
+    // here so that they stay; an SDL_MOUSE_RELATIVE_* in the environment still wins.
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1");
     m_ok = SDL_Init(flags);
     if (!m_ok) {
         m_error = std::format("SDL could not start: {}", SDL_GetError());
@@ -324,15 +336,15 @@ GlApi default_gl_api() {
         if (value == "desktop" || value == "gl") {
             return GlApi::Desktop;
         }
-        if (value == "vulkan" || value == "vk") {
+        if (value == "vulkan" || value == "vk" || value == "metal") {
             return GlApi::Vulkan;
         }
-        log::warn("OPENRAC_GL_API={}: not es, desktop or vulkan, ignored", value);
+        log::warn("OPENRAC_GL_API={}: not es, desktop, vulkan or metal, ignored", value);
     }
-#if defined(__ANDROID__)
+#if defined(OPENRAC_IOS)
+    return GlApi::Vulkan;
+#elif defined(__ANDROID__)
     return GlApi::ES;
-#elif defined(OPENRAC_IOS)
-    return GlApi::Vulkan;  // MoltenVK, linked in: iOS has no OpenGL ES 3.2
 #else
     return GlApi::Desktop;
 #endif
@@ -364,23 +376,17 @@ std::filesystem::path program_folder() {
 // Homebrew or the Vulkan SDK (it has the validation layer, so it comes first when that is asked
 // for); MoltenVK installed there; SDL's own search.
 bool load_vulkan_library(bool validation, std::string& error) {
-#if defined(OPENRAC_IOS)
-    // MoltenVK is linked into the program (cmake/IOS.cmake): SDL finds its vkGetInstanceProcAddr
-    // there when given no library.
-    (void)validation;
-    if (SDL_Vulkan_LoadLibrary(nullptr)) {
-        log::info("vulkan: MoltenVK, linked in");
-        return true;
-    }
-    error = std::format("MoltenVK could not be loaded: {}", SDL_GetError());
-    return false;
-#endif
     std::vector<std::string> paths;
     const std::string_view library = env::value(env::Var::VulkanLibrary).value_or("");
     if (!library.empty()) {
         paths.emplace_back(library);
     }
+#if defined(OPENRAC_IOS)
+    const std::string bundled =
+        (program_folder() / "Frameworks/MoltenVK.framework/MoltenVK").string();
+#else
     const std::string bundled = (program_folder().parent_path() / "Frameworks" / "libMoltenVK.dylib").string();
+#endif
     std::vector<std::string> folders;
     const std::string sdk = env::system_variable("VULKAN_SDK").value_or("");
     if (!sdk.empty()) {
@@ -451,7 +457,7 @@ bool Window::open_vulkan(const WindowConfig& config, std::string& error) {
     if (config.resizable) {
         flags |= SDL_WINDOW_RESIZABLE;
     }
-#if defined(__ANDROID__) || defined(OPENRAC_IOS)
+#if defined(__ANDROID__)
     flags |= SDL_WINDOW_FULLSCREEN;
 #endif
     m_window = SDL_CreateWindow(config.title.c_str(), config.width, config.height, flags);
@@ -474,8 +480,18 @@ bool Window::open_vulkan(const WindowConfig& config, std::string& error) {
          g_vulkan_setup.physical_device,
          g_vulkan_setup.create_device};
     vk.validation = config.debug_context;
+    vk.compile_missing_shaders = config.compile_missing_shaders;
     vk.gpu_breadcrumbs = config.gpu_breadcrumbs;
+#if defined(__APPLE__)
+    // Keep live HDR switching available when MoltenVK exposes HDR colour spaces.
+    vk.hdr_colour_spaces = true;
+#else
     vk.hdr_colour_spaces = config.hdr;
+#endif
+    // A mod-provided device factory keeps the thread it was registered on.
+    if (vk.setup.create_device == nullptr && vk.setup.physical_device == nullptr) {
+        vk.device_work = config.vulkan_device_work;
+    }
     if (!vkgl::open(vk, error)) {
         SDL_DestroyWindow(m_window);
         m_window = nullptr;
@@ -519,11 +535,7 @@ std::unique_ptr<Window> Window::open(const WindowConfig& asked, std::string& err
             return window;
         }
 #if defined(OPENRAC_IOS)
-        // iOS has no OpenGL ES 3.2 to fall back on: MoltenVK is the only way to draw.
-        error = std::format("Vulkan (MoltenVK) could not be used: {}", why);
-        if (!config.hidden) {
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenRAC", error.c_str(), nullptr);
-        }
+        error = std::format("Metal renderer could not start: {}", why);
         return nullptr;
 #endif
         // Drawn with OpenGL instead: the game still runs.
@@ -711,11 +723,7 @@ std::unique_ptr<Window> Window::open(const WindowConfig& asked, std::string& err
 }
 
 Window::~Window() {
-#if defined(OPENRAC_VULKAN)
-    if (m_vulkan) {
-        vkgl::close();
-    }
-#endif
+    close_vulkan();
     if (m_context != nullptr) {
         SDL_GL_DestroyContext(m_context);
     }
@@ -729,9 +737,18 @@ Window::~Window() {
 #endif
 }
 
+void Window::close_vulkan() {
+#if defined(OPENRAC_VULKAN)
+    if (m_vulkan) {
+        vkgl::close();
+        m_vulkan = false;
+    }
+#endif
+}
+
 bool Window::set_display_mode(DisplayMode mode, int display) {
     bool ok = true;
-#if defined(__ANDROID__) || defined(OPENRAC_IOS)
+#if defined(__ANDROID__)
     // No windows on Android: the game always covers the screen, without the system's bars.
     mode = DisplayMode::Borderless;
 #endif
@@ -936,7 +953,29 @@ bool Window::focused() const {
 void Window::swap() {
 #if defined(OPENRAC_VULKAN)
     if (m_vulkan) {
-        vkgl::present();
+        int width = 0, height = 0;
+        drawable_size(width, height);
+        swap(width, height);
+        return;
+    }
+#endif
+    swap(0, 0);
+}
+
+#if defined(OPENRAC_IOS)
+void Window::restore_vulkan_surface() {
+#if defined(OPENRAC_VULKAN)
+    if (m_vulkan) {
+        vkgl::restore_window_surface();
+    }
+#endif
+}
+#endif
+
+void Window::swap([[maybe_unused]] int drawable_width, [[maybe_unused]] int drawable_height) {
+#if defined(OPENRAC_VULKAN)
+    if (m_vulkan) {
+        vkgl::present(drawable_width, drawable_height);
         return;
     }
 #endif

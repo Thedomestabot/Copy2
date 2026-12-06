@@ -4,8 +4,12 @@
 #include "scene/level.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <cgltf.h>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -14,12 +18,19 @@
 #include <map>
 #include <stb_image.h>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
+#include "common/joining_thread.h"
 #include "common/json.h"
 #include "common/log.h"
 #include "common/profiler.h"
-#include "renderer/texture_pack.h"
+#include "materials/catalog.h"
+#include "renderer/settings/atmosphere_settings.h"
+#include "renderer/settings/shadow_settings.h"
+#include "renderer/textures/pcsx2_pack.h"
+#include "renderer/textures/texture_pack.h"
+#include "scene/joint_name.h"
 #include "scene/material_overrides.h"
 
 namespace openrac::scene {
@@ -27,19 +38,27 @@ namespace openrac::scene {
 namespace fs = std::filesystem;
 
 namespace {
-// The importer already maps exported joint_NNN names to the game's stable joint numbers.
-int bone_number(const cgltf_node* node, int fallback) {
-    if (node && node->name && std::strncmp(node->name, "joint_", 6) == 0) {
-        return std::clamp(std::atoi(node->name + 6), 0, 255);
+// The importer maps exported joint_NNN names to the game's stable joint numbers (joint_name.h). The
+// palette has 256 slots: a number past 255 is 255, so that joint shares slot 255. Clamped, not
+// refused, because every model loads through here (levels, mobys, props); logged.
+int skin_joint(const cgltf_node* node, int fallback) {
+    const int number =
+        node != nullptr && node->name != nullptr ? joint_number(node->name, fallback) : fallback;
+    if (number > 255) {
+        log::warn(
+            "joint {} is past 255: it shares palette slot 255",
+            node && node->name ? node->name : "(unnamed)"
+        );
+        return 255;
     }
-    return fallback;
+    return number;
 }
 
 // Retain bind frames so P*S skinning palettes can recover the attachment frame P.
 void retain_bones(Model& model, const cgltf_skin& skin) {
     for (cgltf_size j = 0; j < skin.joints_count; ++j) {
         const auto* joint = skin.joints[j];
-        const int number = bone_number(joint, int(j));
+        const int number = skin_joint(joint, int(j));
         model.bones.resize(std::max(model.bones.size(), std::size_t(number + 1)));
         auto& bone = model.bones[std::size_t(number)];
         bone.name = joint && joint->name ? joint->name : "joint_" + std::to_string(number);
@@ -59,7 +78,7 @@ void retain_bones(Model& model, const cgltf_skin& skin) {
         }
         for (cgltf_size p = 0; p < skin.joints_count; ++p) {
             if (joint && joint->parent == skin.joints[p]) {
-                bone.parent = bone_number(skin.joints[p], int(p));
+                bone.parent = skin_joint(skin.joints[p], int(p));
                 break;
             }
         }
@@ -123,6 +142,175 @@ fs::path override_of(const fs::path& path, const LevelData& level, int* overridd
     return (level.dir / rel).lexically_normal();
 }
 
+// A PNG's big-endian 32-bit word at `bytes`.
+std::uint32_t png_word(const char* bytes) {
+    const auto* b = reinterpret_cast<const unsigned char*>(bytes);
+    return (std::uint32_t{b[0]} << 24) | (std::uint32_t{b[1]} << 16) | (std::uint32_t{b[2]} << 8)
+           | b[3];
+}
+
+// Editor exports retain the texture's indexed raster and its palette in the PNG. The picture is
+// the pack's cached one, not a copy: a level holds hundreds of them, each many times the original.
+// `hold` keeps it in the pack's cache while the level loads (read_pack_pictures_ahead).
+renderer::pcsx2_pack::Picture pcsx2_picture(
+    const fs::path& path, renderer::pcsx2_pack::Hold hold = renderer::pcsx2_pack::Hold::No
+) {
+    if (!renderer::pcsx2_pack::enabled()) {
+        return {};
+    }
+    std::ifstream file(path, std::ios::binary);
+    std::array<char, 8> header{};
+    if (!file.read(header.data(), header.size())
+        || std::string_view(header.data(), header.size()) != "\x89PNG\r\n\x1a\n") {
+        return {};
+    }
+    std::array<std::uint8_t, 768> rgb{};
+    std::array<std::uint8_t, 256> alpha{}, raw_alpha{};
+    bool has_palette = false, has_alpha = false, has_raw_alpha = false;
+    std::vector<char> compressed;
+    unsigned width = 0;
+    unsigned height = 0;
+    std::size_t row_bytes = 0;
+    while (file.read(header.data(), header.size())) {
+        const std::uint32_t size = png_word(header.data());
+        const std::string_view type(header.data() + 4, 4);
+        if (type == "IHDR") {
+            // IHDR: width and height, then bit depth 8, colour type 3 (indexed), no interlace.
+            std::array<char, 13> info{};
+            if (size != info.size() || !file.read(info.data(), info.size()) || info[8] != 8
+                || info[9] != 3 || info[12] != 0) {
+                return {};
+            }
+            width = png_word(info.data());
+            height = png_word(info.data() + 4);
+            // PCSX2 names only power-of-two textures up to the GS's largest side.
+            if (width > renderer::kMaxTextureSide || height > renderer::kMaxTextureSide
+                || !std::has_single_bit(width) || !std::has_single_bit(height)) {
+                return {};
+            }
+            row_bytes = (std::size_t{width} + 1) * height;
+        } else if (type == "PLTE" && size == rgb.size()) {
+            has_palette = static_cast<bool>(file.read(reinterpret_cast<char*>(rgb.data()), size));
+        } else if (type == "tRNS" && size == alpha.size()) {
+            has_alpha = static_cast<bool>(file.read(reinterpret_cast<char*>(alpha.data()), size));
+        } else if (type == "orAC" && size == raw_alpha.size()) {
+            has_raw_alpha =
+                static_cast<bool>(file.read(reinterpret_cast<char*>(raw_alpha.data()), size));
+        } else if (type == "IDAT") {
+            const auto offset = compressed.size();
+            // Rows before IHDR, or far more data than the rows need: not the editor's export.
+            if (row_bytes == 0 || offset + size > row_bytes + 65536) {
+                return {};
+            }
+            compressed.resize(offset + size);
+            file.read(compressed.data() + offset, size);
+        } else if (type == "IEND") {
+            break;
+        } else {
+            file.seekg(size, std::ios::cur);
+        }
+        file.seekg(4, std::ios::cur);  // CRC
+    }
+    if (!has_palette || !has_alpha || compressed.empty()) {
+        return {};
+    }
+    const std::size_t stride = std::size_t{width} + 1;
+    std::vector<char> rows(row_bytes);
+    if (stbi_zlib_decode_buffer(
+            rows.data(),
+            static_cast<int>(rows.size()),
+            compressed.data(),
+            static_cast<int>(compressed.size())
+        )
+        != static_cast<int>(rows.size())) {
+        return {};
+    }
+    std::vector<std::uint8_t> raster;
+    raster.reserve(row_bytes);
+    for (std::size_t y = 0; y < rows.size(); y += stride) {
+        if (rows[y] != 0) {
+            return {};  // The editor writes unfiltered rows.
+        }
+        raster.insert(raster.end(), rows.data() + y + 1, rows.data() + y + stride);
+    }
+    std::array<std::uint32_t, 256> palette{};
+    for (std::size_t i = 0; i < palette.size(); ++i) {
+        const auto a = has_raw_alpha ? raw_alpha[i] : (alpha[i] + 1u) / 2;
+        palette[i] = renderer::rgba(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], a);
+    }
+    return renderer::pcsx2_pack::find_indexed8(
+        static_cast<int>(width),
+        static_cast<int>(height),
+        raster,
+        palette,
+        renderer::AlphaScale::Full,
+        hold
+    );
+}
+
+// A level texture's name in the own texture pack, read as image_index() reads it so that the hash
+// is the same; a hash of 0 when the file cannot be read.
+renderer::texture_pack::TextureId own_pack_id(const fs::path& path) {
+    int w = 0;
+    int h = 0;
+    int channels = 0;
+    unsigned char* pixels = stbi_load(path.string().c_str(), &w, &h, &channels, 4);
+    if (pixels == nullptr) {
+        return {};
+    }
+    renderer::Rgba8Image image(w, h);
+    std::copy(pixels, pixels + static_cast<std::ptrdiff_t>(w) * h * 4, image.pixels.begin());
+    stbi_image_free(pixels);
+    return {renderer::texture_pack::image_hash(image), w, h};
+}
+
+// With a texture pack: the level's textures looked up in it all at once, on several threads, so
+// that its big pictures are decoded side by side, not one after another while the level loads.
+// A PCSX2 pack's pictures stay in its cache until release_held() (load_level), however full.
+void read_pack_pictures_ahead(const fs::path& dir) {
+    const bool own = renderer::texture_pack::has_pictures();
+    const bool pcsx2 = renderer::pcsx2_pack::enabled();
+    if (!own && !pcsx2) {
+        return;
+    }
+    std::vector<fs::path> files;
+    std::error_code e;
+    for (auto it = fs::recursive_directory_iterator(dir, e);
+         it != fs::recursive_directory_iterator();
+         it.increment(e)) {
+        if (it->is_regular_file(e) && it->path().extension() == ".png") {
+            files.push_back(it->path());
+        }
+    }
+    std::vector<renderer::texture_pack::TextureId> ids(files.size());
+    std::atomic<std::size_t> next{0};
+    {
+        constexpr unsigned kMostThreads = 8;
+        const unsigned count = std::clamp(std::thread::hardware_concurrency(), 1u, kMostThreads);
+        std::vector<JoiningThread> workers;
+        for (unsigned i = 0; i < count; ++i) {
+            workers.emplace_back([&] {
+                for (std::size_t at = next++; at < files.size(); at = next++) {
+                    // The own pack's name first: image_index() asks it before the PCSX2 pack.
+                    if (own) {
+                        ids[at] = own_pack_id(files[at]);
+                    }
+                    if (pcsx2) {
+                        pcsx2_picture(files[at], renderer::pcsx2_pack::Hold::UntilReleased);
+                    }
+                }
+            });
+        }
+    }
+    // The own pack reads its pictures from the names found (a PCSX2 pack's are read already).
+    if (own) {
+        std::erase_if(ids, [](const renderer::texture_pack::TextureId& id) {
+            return id.hash == 0;
+        });
+        renderer::texture_pack::read_level_pictures(ids);
+    }
+}
+
 int image_index(const fs::path& requested, LevelData& level) {
     int overridden = 0;
     const std::string key =
@@ -150,16 +338,42 @@ int image_index(const fs::path& requested, LevelData& level) {
     // A texture pack's picture of it (docs/port/TEXTURE_PACKS.md), at any size, and its frames
     // when it is animated.
     renderer::texture_pack::Replacement replaced;
-    renderer::texture_pack::replace(image, {.level = level.level}, &replaced);
+    // The original's texels, while a pack may replace them: its material identity is the original's.
+    renderer::Rgba8Image original;
+    if (renderer::texture_pack::has_pictures()) {
+        original = image;
+    }
+    std::string identity;
+    // A PCSX2 pack's picture: the level keeps the original texels, the GPU draws the picture.
+    renderer::pcsx2_pack::Picture picture;
+    if (renderer::texture_pack::replace(image, {.level = level.level}, &replaced)) {
+        identity = materials::texture_identity(original.width, original.height, original.pixels);
+    } else if (pixels != nullptr) {
+        picture = pcsx2_picture(key);
+    }
+    level.image_identities.resize(level.images.size());
+    level.image_identities.push_back(std::move(identity));
     level.image_animations.resize(level.images.size());
     level.image_animations.push_back(std::move(replaced.animation));
+    level.image_blocks.resize(level.images.size());
+    level.image_blocks.push_back(std::move(replaced.blocks));
+    // Translucency is the drawn picture's, as when the picture replaced the texels.
+    constexpr std::uint8_t kOpaqueAlpha = 250;
+    const renderer::Rgba8Image& drawn = picture.image != nullptr ? *picture.image : image;
     bool translucent = false;
-    for (std::size_t i = 3; i < image.pixels.size(); i += 4) {
-        if (image.pixels[i] < 250) {
-            translucent = true;
-            break;
+    // Blocks are read as the GPU reads them; texels one by one.
+    if (picture.blocks != nullptr) {
+        translucent = renderer::pcsx2_pack::has_alpha_below(*picture.blocks, kOpaqueAlpha);
+    } else {
+        for (std::size_t i = 3; i < drawn.pixels.size(); i += 4) {
+            if (drawn.pixels[i] < kOpaqueAlpha) {
+                translucent = true;
+                break;
+            }
         }
     }
+    level.image_pictures.resize(level.images.size());
+    level.image_pictures.push_back(std::move(picture));
     level.images.push_back(std::move(image));
     level.translucent_images.push_back(translucent);
     return pixels != nullptr ? static_cast<int>(level.images.size() - 1) : -1;
@@ -171,6 +385,9 @@ int material_index(
 ) {
     const auto* source = primitive.material;
     Material m;
+    // The export's extras "opaque": a material the game blends opaque whatever its texels' alpha
+    // (Up Your Arsenal's ties with ALPHA_1 0x20, extractor/ties.py), drawn solid below.
+    bool opaque = false;
     // A missing glTF material is the model's implicit slot.
     m.source_slot = source ? static_cast<int>(source - data.materials) : -1;
     if (source != nullptr) {
@@ -178,6 +395,12 @@ int material_index(
         m.cutout = source->alpha_mode == cgltf_alpha_mode_mask;
         m.metal = source->name != nullptr && std::strncmp(source->name, "metal_", 6) == 0;
         m.blend = source->alpha_mode == cgltf_alpha_mode_blend;
+        if (source->extras.data != nullptr) {
+            json::Value extras;
+            std::string ignored;
+            opaque = json::parse(source->extras.data, extras, ignored)
+                     && extras["opaque"].boolean();
+        }
         const float strength =
             source->has_emissive_strength ? source->emissive_strength.emissive_strength : 1.0f;
         for (unsigned c = 0; c < 3; ++c) {
@@ -209,13 +432,15 @@ int material_index(
     // static layers' and mobys' alpha test, GEQUAL 0x80 for the static layers and TEST 0x5360b for
     // mobys: texels at 0x80 written with depth, the others blended, colour only), whatever the
     // export's alpha mode says: the export marks a texture MASK only when it has fully clear texels
-    // (editor/formats.py, Texture.cutout), so a sheet of glass, part-clear all over, came out
+    // (extractor/formats.py, Texture.cutout), so a sheet of glass, part-clear all over, came out
     // opaque. Kalebo III's glass sheets (moby class 800, alpha 0x32..0x53) were solid teal walls,
     // Novalis's windows by the plumber (a tie, glass at alpha 0x1F in an opaque frame) solid
     // blue-grey panes; part-clear terrain, tie and shrub textures of other levels (Veldin's,
     // alpha 0x3A all over) drew solid as well. The sky and the collision overlay are BLEND
-    // materials and keep their own passes.
-    if (!m.cutout && !m.metal && !m.blend && m.image >= 0
+    // materials and keep their own passes. A material the game blends opaque (extras "opaque")
+    // stays solid: the Galactic Rangers' dropship's hull (Veldin's ties 6759, 6760 and 6762, ALPHA_1
+    // 0x20 on pictures at alpha 0x0B to 0x1E) was drawn see-through.
+    if (!opaque && !m.cutout && !m.metal && !m.blend && m.image >= 0
         && static_cast<std::size_t>(m.image) < level.translucent_images.size()) {
         m.cutout = level.translucent_images[static_cast<std::size_t>(m.image)];
     }
@@ -254,7 +479,7 @@ bool read_matrix(const json::Value& value, Mat4& out) {
 }
 
 // A colour per class number, for boxes: the golden-ratio hue walk the
-// editor's Godot export uses for its markers.
+// OpenRAC Editor's level export uses for its markers.
 std::array<float, 4> class_colour(int class_id) {
     const double hue = std::fmod(class_id * 0.618034, 1.0) * 6.0;
     const double s = 0.65;
@@ -337,6 +562,12 @@ std::optional<std::uint32_t> load_model(
         error = std::format("cannot read the buffers of {}", name);
         return std::nullopt;
     }
+    // Accessors past their buffers, joints with no matrix: read nothing of a broken file.
+    if (cgltf_validate(data) != cgltf_result_success) {
+        cgltf_free(data);
+        error = std::format("{} is not valid glTF", name);
+        return std::nullopt;
+    }
     const fs::path base = path.parent_path();
     Model model;
     model.name = path.filename().string();
@@ -360,12 +591,7 @@ std::optional<std::uint32_t> load_model(
             retain_bones(model, *node.skin);
             for (cgltf_size j = 0; j < node.skin->joints_count; ++j) {
                 const cgltf_node* joint = node.skin->joints[j];
-                int number = static_cast<int>(j);
-                if (joint != nullptr && joint->name != nullptr
-                    && std::strncmp(joint->name, "joint_", 6) == 0) {
-                    number = std::atoi(joint->name + 6);
-                }
-                skin_joints.push_back(static_cast<std::uint8_t>(std::clamp(number, 0, 255)));
+                skin_joints.push_back(static_cast<std::uint8_t>(skin_joint(joint, int(j))));
             }
         }
         for (cgltf_size p = 0; p < node.mesh->primitives_count; ++p) {
@@ -461,10 +687,21 @@ std::optional<std::uint32_t> load_model(
                 out.shell = std::atoi(node.name + 4);
             }
             if (node.name != nullptr && std::strncmp(node.name, "Terrain_", 8) == 0) {
+                // Terrain_MMM, or Terrain_cN_MMM for a streamed chunk's (OpenRAC Editor's openrac/tools/godot.py
+                // chunk_terrain).
+                const char* at = node.name + 8;
+                long chunk = 0;
+                if (*at == 'c') {
+                    char* after = nullptr;
+                    chunk = std::strtol(at + 1, &after, 10);
+                    at = after != at + 1 && *after == '_' ? after + 1 : node.name;
+                }
                 char* end = nullptr;
-                const long fragment = std::strtol(node.name + 8, &end, 10);
-                if (end != node.name + 8 && *end == 0 && fragment >= 0 && fragment < 1000000) {
+                const long fragment = std::strtol(at, &end, 10);
+                if (at != node.name && end != at && *end == 0 && fragment >= 0 && fragment < 1000000
+                    && chunk >= 0 && chunk < 16) {
                     out.terrain_fragment = static_cast<int>(fragment);
+                    out.terrain_chunk = static_cast<int>(chunk);
                 }
             }
             model.primitives.push_back(out);
@@ -476,6 +713,166 @@ std::optional<std::uint32_t> load_model(
     }
     level.models.push_back(std::move(model));
     return static_cast<std::uint32_t>(level.models.size() - 1);
+}
+
+bool load_preview_animation(
+    const fs::path& path, Model& model, const char* clip, const LevelData* geometry
+) {
+    cgltf_options options{};
+    cgltf_data* raw = nullptr;
+    const auto name = path.string();
+    if (cgltf_parse_file(&options, name.c_str(), &raw) != cgltf_result_success) {
+        return false;
+    }
+    const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(raw, cgltf_free);
+    if (cgltf_load_buffers(&options, raw, name.c_str()) != cgltf_result_success
+        || raw->skins_count != 1 || model.bones.empty()) {
+        return false;
+    }
+    const cgltf_animation* animation = nullptr;
+    for (cgltf_size i = 0; i < raw->animations_count; ++i) {
+        if (raw->animations[i].name && std::strcmp(raw->animations[i].name, clip) == 0) {
+            animation = &raw->animations[i];
+        }
+    }
+    if (!animation) {
+        return false;
+    }
+    float duration = 0;
+    for (cgltf_size i = 0; i < animation->samplers_count; ++i) {
+        const auto& sampler = animation->samplers[i];
+        if (!sampler.input || !sampler.output || sampler.input->count == 0
+            || sampler.output->count != sampler.input->count
+            || sampler.interpolation == cgltf_interpolation_type_cubic_spline) {
+            return false;
+        }
+        float last = 0;
+        if (!cgltf_accessor_read_float(sampler.input, sampler.input->count - 1, &last, 1)
+            || !std::isfinite(last)) {
+            return false;
+        }
+        duration = std::max(duration, last);
+    }
+    // Retail weapon display sequences can be a single authored pose at time zero.
+    if (duration < 0 || duration > 30) {
+        return false;
+    }
+    const auto& skin = raw->skins[0];
+    std::vector<std::vector<Mat4>> poses;
+    const int frames = std::max(1, int(std::ceil(duration * 60)));
+    for (int frame = 0; frame < frames; ++frame) {
+        const float time = float(frame) / 60;
+        for (cgltf_size i = 0; i < animation->channels_count; ++i) {
+            const auto& channel = animation->channels[i];
+            auto* node = channel.target_node;
+            if (!node || !channel.sampler) {
+                return false;
+            }
+            const auto& sampler = *channel.sampler;
+            cgltf_size a = 0;
+            float ta = 0, tb = 0;
+            cgltf_accessor_read_float(sampler.input, 0, &ta, 1);
+            while (a + 1 < sampler.input->count) {
+                cgltf_accessor_read_float(sampler.input, a + 1, &tb, 1);
+                if (tb > time) {
+                    break;
+                }
+                ta = tb;
+                ++a;
+            }
+            const auto b = std::min(a + 1, sampler.input->count - 1);
+            cgltf_accessor_read_float(sampler.input, b, &tb, 1);
+            const bool rotation = channel.target_path == cgltf_animation_path_type_rotation;
+            const int count = rotation ? 4 : 3;
+            float from[4]{}, to[4]{}, value[4]{};
+            if (!cgltf_accessor_read_float(sampler.output, a, from, count)
+                || !cgltf_accessor_read_float(sampler.output, b, to, count)) {
+                return false;
+            }
+            const float weight = sampler.interpolation == cgltf_interpolation_type_step || tb <= ta
+                                     ? 0
+                                     : std::clamp((time - ta) / (tb - ta), 0.0f, 1.0f);
+            float dot = 0;
+            for (int j = 0; j < count; ++j) {
+                dot += from[j] * to[j];
+            }
+            float norm = 0;
+            for (int j = 0; j < count; ++j) {
+                value[j] = from[j] * (1 - weight) + to[j] * weight * (rotation && dot < 0 ? -1 : 1);
+                norm += value[j] * value[j];
+            }
+            node->has_matrix = false;
+            if (rotation) {
+                if (norm <= 0) {
+                    return false;
+                }
+                for (int j = 0; j < 4; ++j) {
+                    node->rotation[j] = value[j] / std::sqrt(norm);
+                }
+                node->has_rotation = true;
+            } else if (channel.target_path == cgltf_animation_path_type_translation) {
+                std::copy_n(value, 3, node->translation);
+                node->has_translation = true;
+            } else if (channel.target_path == cgltf_animation_path_type_scale) {
+                std::copy_n(value, 3, node->scale);
+                node->has_scale = true;
+            } else {
+                return false;
+            }
+        }
+        std::vector<Mat4> pose(model.bones.size(), renderer::identity());
+        for (cgltf_size j = 0; j < skin.joints_count; ++j) {
+            const auto number = std::size_t(skin_joint(skin.joints[j], int(j)));
+            if (!skin.joints[j] || number >= pose.size()) {
+                return false;
+            }
+            Mat4 world{}, inverse = renderer::identity();
+            cgltf_node_transform_world(skin.joints[j], world.data());
+            if (skin.inverse_bind_matrices
+                && !cgltf_accessor_read_float(skin.inverse_bind_matrices, j, inverse.data(), 16)) {
+                return false;
+            }
+            pose[number] = renderer::multiply(world, inverse);
+        }
+        poses.push_back(std::move(pose));
+    }
+    if (geometry) {
+        std::vector<std::uint32_t> vertices;
+        for (const auto& primitive : model.primitives) {
+            for (std::uint32_t i = 0; i < primitive.index_count; ++i) {
+                vertices.push_back(geometry->indices[primitive.first_index + i]);
+            }
+        }
+        std::sort(vertices.begin(), vertices.end());
+        vertices.erase(std::unique(vertices.begin(), vertices.end()), vertices.end());
+        Vec3 low{3.0e38f, 3.0e38f, 3.0e38f}, high{-3.0e38f, -3.0e38f, -3.0e38f};
+        for (const auto& pose : poses) {
+            for (const auto index : vertices) {
+                const auto& vertex = geometry->vertices[index];
+                const Vec3 position{vertex.position[0], vertex.position[1], vertex.position[2]};
+                Vec3 skinned{};
+                float weight = 0;
+                for (int j = 0; j < 4; ++j) {
+                    if (vertex.weights[j] <= 0 || vertex.joints[j] >= pose.size()) {
+                        continue;
+                    }
+                    const auto point = renderer::transform_point(pose[vertex.joints[j]], position);
+                    for (int axis = 0; axis < 3; ++axis) {
+                        skinned[axis] += point[axis] * vertex.weights[j];
+                    }
+                    weight += vertex.weights[j];
+                }
+                grow(low, high, weight > 0 ? skinned : position);
+            }
+        }
+        if (!vertices.empty()) {
+            model.preview_min = low;
+            model.preview_max = high;
+            model.preview_bounds = true;
+        }
+    }
+    model.preview_poses = std::move(poses);
+    return true;
 }
 
 std::uint32_t add_box_model(LevelData& level) {
@@ -561,14 +958,147 @@ Vec3 bounds_centre(const Model& model, const Mat4& matrix) {
     );
 }
 
+static std::optional<DirectionalLightDefaults> read_directional_light(const json::Value& light) {
+    DirectionalLightDefaults result;
+    if (light.is_null()) {
+        return result;
+    }
+    if (!light.is_object()) {
+        return std::nullopt;
+    }
+    const auto read_vector = [](const json::Value& value, std::optional<Vec3>& output, double min) {
+        if (value.is_null()) {
+            return true;
+        }
+        if (!value.is_array() || value.items().size() != 3) {
+            return false;
+        }
+        Vec3 vector{};
+        for (unsigned i = 0; i < vector.size(); ++i) {
+            const auto component = value[i].number(-2);
+            if (!(component >= min && component <= 1)) {
+                return false;
+            }
+            vector[i] = static_cast<float>(component);
+        }
+        output = vector;
+        return true;
+    };
+    const auto& intensity = light["intensity"];
+    const double gain = intensity.is_null() ? 1. : intensity.number(-1);
+    if (!(gain >= 0 && gain <= DirectionalLightDefaults::kMaxIntensity)
+        || !read_vector(light["colour"], result.colour, 0)
+        || !read_vector(light["direction"], result.direction, -1)) {
+        return std::nullopt;
+    }
+    if (result.direction) {
+        const float norm = std::sqrt(renderer::dot(*result.direction, *result.direction));
+        if (norm < 1e-4f) {
+            return std::nullopt;
+        }
+        for (float& component : *result.direction) {
+            component /= norm;
+        }
+    }
+    result.intensity = static_cast<float>(gain);
+    if (const auto& shadow = light["shadow_distance"]; !shadow.is_null()) {
+        const auto distance = shadow.number();
+        if (!(distance >= renderer::kMinDirectionalShadowDistance
+              && distance <= renderer::kMaxDirectionalShadowDistance)) {
+            return std::nullopt;
+        }
+        result.shadow_distance = static_cast<float>(distance);
+    }
+    return result;
+}
+
+static std::shared_ptr<const renderer::AtmosphereSettings> read_atmosphere(const fs::path& path) {
+    std::error_code ignored;
+    if (!fs::is_regular_file(path, ignored)) {
+        return {};
+    }
+    json::Value doc;
+    std::string error;
+    if (!json::parse_file(path.string(), doc, error)) {
+        log::warn("{}: {}", path.string(), error);
+        return {};
+    }
+    if (doc["version"].number() != 1) {
+        log::warn("{}: expected atmosphere profile version 1", path.string());
+        return {};
+    }
+
+    renderer::AtmosphereSettings result;
+    if (const auto& quality = doc["quality"]; !quality.is_null()) {
+        const auto& keys = renderer::kVolumetricQualityKeys;
+        const auto match = std::ranges::find_if(keys, [&](std::string_view key) {
+            return key == quality.string();
+        });
+        if (match == std::end(keys)) {
+            log::warn("{}: invalid atmosphere quality", path.string());
+            return {};
+        }
+        result.quality = static_cast<renderer::VolumetricQuality>(match - std::begin(keys));
+    }
+    if (const auto& colour = doc["skybox_colour"]; !colour.is_null()) {
+        if (colour.type() != json::Value::Type::Bool) {
+            log::warn("{}: skybox_colour must be a boolean", path.string());
+            return {};
+        }
+        result.skybox_colour = colour.boolean();
+    }
+
+    const struct {
+        const char* key;
+        float& output;
+        float min, max;
+    } fields[] = {
+        {"haze", result.haze, 0, 4},
+        {"distance", result.distance, 10, 2000},
+        {"depth_falloff", result.depth_falloff, 0, 8},
+        {"height_density", result.height_density, 0, 1},
+        {"base_height", result.base_height, -100000, 100000},
+        {"height_falloff", result.height_falloff, 0, 4},
+        {"sun_strength", result.sun_strength, 0, 1},
+        {"jitter_size", result.jitter_size, 0, 1},
+        {"anisotropy", result.anisotropy, -.8f, .8f},
+    };
+
+    for (const auto& field : fields) {
+        const auto& entry = doc[field.key];
+        if (entry.is_null()) {
+            continue;
+        }
+        const double number = entry.number(std::numeric_limits<double>::quiet_NaN());
+        if (!(number >= field.min && number <= field.max)) {
+            log::warn("{}: invalid atmosphere {}", path.string(), field.key);
+            return {};
+        }
+        field.output = static_cast<float>(number);
+    }
+    log::info("Loaded atmosphere profile {}", path.string());
+    return std::make_shared<const renderer::AtmosphereSettings>(result);
+}
+
 bool load_level(
     const fs::path& dir,
     LevelData& out,
     std::string& error,
     const fs::path& edited,
-    const std::vector<fs::path>& mod_roots
+    const std::vector<fs::path>& mod_roots,
+    void (*prepare_geometry)(LevelData&)
 ) {
     const profiling::Zone trace("Load level assets");
+
+    // The pack's pictures read ahead for this level and not used are freed, whatever the outcome.
+    struct DropPictures {
+        ~DropPictures() {
+            renderer::texture_pack::drop_level_pictures();
+            renderer::pcsx2_pack::release_held();
+        }
+    } drop_pictures;
+
+    read_pack_pictures_ahead(dir);
 
     out = LevelData{};
     out.dir = dir;
@@ -589,6 +1119,29 @@ bool load_level(
         return false;
     }
     out.game = manifest["game"].string();
+    out.atmosphere = read_atmosphere(override_of(dir / "atmosphere.json", out, nullptr));
+    const auto lighting_path = override_of(dir / "directional-lighting.json", out, nullptr);
+    std::error_code lighting_error;
+    if (fs::is_regular_file(lighting_path, lighting_error)) {
+        json::Value lighting;
+        std::string parse_error;
+        if (!json::parse_file(lighting_path.string(), lighting, parse_error)) {
+            log::warn("{}: {}", lighting_path.string(), parse_error);
+        } else if (lighting["version"].number() != 1
+                   || lighting["fill_light"].type() != json::Value::Type::Bool) {
+            log::warn("{}: expected version 1 and a boolean fill_light", lighting_path.string());
+        } else {
+            out.fill_light = lighting["fill_light"].boolean();
+            constexpr std::array names{"main", "fill"};
+            for (unsigned i = 0; i < names.size(); ++i) {
+                if (auto light = read_directional_light(lighting[names[i]])) {
+                    out.directional_lights[i] = *light;
+                } else {
+                    log::warn("{}: invalid {} light defaults", lighting_path.string(), names[i]);
+                }
+            }
+        }
+    }
     const int format = static_cast<int>(manifest["format"].number(-1));
     if (format < kManifestFormat || format > kManifestFormatNewest) {
         // Newer levels than the game: the game is the old part, and reading the levels again
@@ -814,6 +1367,52 @@ bool load_level(
                     fades_known = fades_known && cls["billboard_fade"].is_number();
                 }
             }
+        }
+    }
+
+    // Moby classes the level imports from other levels (the editor's classes.tsv beside the
+    // edited placements, "class<TAB>level" lines; rac1/host/foreign_class.c runs them): each
+    // class's model as its own level's manifest has it.
+    if (!out.overrides.empty()) {
+        std::ifstream imported(out.overrides / "classes.tsv");
+        std::string line;
+        while (std::getline(imported, line)) {
+            int id = -1, from = -1;
+            if (line.empty() || line[0] == '#'
+                || std::sscanf(line.c_str(), "%d\t%d", &id, &from) != 2 || id < 0 || from < 0
+                || mobys.contains(id)) {
+                continue;
+            }
+            const fs::path other = dir.parent_path() / std::format("level_{:02}", from);
+            if (other.filename() == dir.filename()) {
+                continue;  // its own level's: the runtime leaves it out too (foreign_class.c)
+            }
+            json::Value other_manifest;
+            std::string other_error;
+            if (!json::parse_file(
+                    (other / "manifest.json").string(), other_manifest, other_error
+                )) {
+                log::warn("imported moby class {}: {}", id, other_error);
+                continue;
+            }
+            const json::Value& cls = other_manifest["classes"]["moby"][std::to_string(id)];
+            if (!cls["mesh"].is_string()) {
+                // A class with no data (a controller or trigger) has no model, and says so by its
+                // empty blob; any other is worth a warning.
+                std::error_code e;
+                const auto blob = out.overrides / "classes" / std::format("{}.bin", id);
+                if (fs::file_size(blob, e) != 0 || e) {
+                    log::warn("imported moby class {}: level {} has no model of it", id, from);
+                }
+                continue;
+            }
+            std::string model_error;
+            auto model = load_model(other / cls["mesh"].string(), out, model_error);
+            if (!model) {
+                log::warn("imported moby class {}: {}", id, model_error);
+                continue;
+            }
+            mobys[id] = {*model, static_cast<float>(cls["scale"].number(1.0)), false};
         }
     }
 
@@ -1189,8 +1788,8 @@ bool load_level(
         if (!edit.is_object()) {
             continue;
         }
-        // The old whole-material brightness bypass is retired. A legacy flag by
-        // itself must not silently turn an ordinary surface into an emitter.
+        // A preserve_authored_lighting flag by itself is ignored: it must not turn an ordinary
+        // surface into an emitter.
         const bool legacy_only =
             edit.members().size() == 1 && !edit["preserve_authored_lighting"].is_null();
         if (legacy_only) {
@@ -1254,6 +1853,13 @@ bool load_level(
         }
         material.emission_vertex_colour =
             edit["vertex_colour"].boolean(material.emission_vertex_colour);
+        if (const auto& average = edit["average_for_bake"]; !average.is_null()) {
+            if (average.type() != json::Value::Type::Bool) {
+                error = "average_for_bake requires a boolean in probe-emission.json";
+                return false;
+            }
+            material.average_emission_for_bake = average.boolean();
+        }
         material.diffuse_scale =
             static_cast<float>(edit["diffuse_scale"].number(material.diffuse_scale));
         if (!std::isfinite(material.diffuse_scale) || material.diffuse_scale < 0
@@ -1324,7 +1930,13 @@ bool load_level(
         out.pvs.grid.empty() ? "unavailable" : "loaded",
         out.pvs.grid.size()
     );
+    if (prepare_geometry) {
+        prepare_geometry(out);
+    }
+    prepare_chrome_geometry(out);
     prepare_material_overrides(out);
+    // The pack's HUD and effect pictures, read now behind the loading screen, not while playing.
+    renderer::texture_pack::preload();
     return true;
 }
 

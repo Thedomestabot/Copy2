@@ -3,6 +3,7 @@
 in vec3 v_world;
 #endif
 in vec3 v_water_rest;
+flat in vec2 v_water_art_axis;
 uniform samplerBuffer water_bodies;
 uniform sampler2D water_coast_map;
 uniform sampler2D water_wave_map;
@@ -93,10 +94,11 @@ vec3 water_direct_specular(vec3 p,vec3 n,vec3 eye,float roughness,float shadow,o
     vec3 result=vec3(0);
     irradiance=vec3(0);
     for(int light=0;light<2;++light) {
-        vec3 direction=light_sets[light*2+1].xyz;
-        if(light==0 && probe_sunlight_direction.w!=0.) direction=probe_sunlight_direction.xyz;
+        vec4 colour;
+        vec3 direction;
+        probe_directional_light(light, vec4(0.0), colour, direction);
         if(dot(direction,direction)<1e-8) continue;
-        vec3 radiance=max(light_sets[light*2].rgb,vec3(0));
+        vec3 radiance=max(colour.rgb,vec3(0));
         if(light==0) radiance*=probe_sunlight_scale*shadow;
         vec3 light_direction=-normalize(direction);
         irradiance+=radiance*float(max(dot(mp_vec3(n),mp_vec3(light_direction)),mp_float(0)));
@@ -209,7 +211,9 @@ vec3 effect_material(vec3 painted) {
         }
 #endif
     }
-    if (chosen<0) return painted;
+    // Pixels off every body stay in the quad: dFdx below is undefined once a neighbour has returned.
+    const bool outside=chosen<0;
+    if(outside) chosen=0;
     vec4 origin=texelFetch(water_bodies,chosen*5);
     vec4 u=texelFetch(water_bodies,chosen*5+1),v=texelFetch(water_bodies,chosen*5+2);
     vec4 plane=texelFetch(water_bodies,chosen*5+3);
@@ -257,7 +261,12 @@ vec3 effect_material(vec3 painted) {
     if(water_fine_strength>0.) {
         vec2 dpdx=dFdx(v_water_rest.xy),dpdy=dFdy(v_water_rest.xy);
         vec2 texture_uv=v_stq.xy/v_stq.z;
-        vec2 axis=water_art_direction(dpdx,dpdy,dFdx(texture_uv),dFdy(texture_uv),flow.xy);
+        // Still pools share a ripple direction and phase across their authored triangles.
+        vec2 axis=vec2(1,0);
+        if(dot(flow.xy,flow.xy)>1e-8) {
+            axis=dot(v_water_art_axis,v_water_art_axis)>.5?v_water_art_axis
+                :water_art_direction(dpdx,dpdy,dFdx(texture_uv),dFdy(texture_uv),flow.xy);
+        }
         float painted_weight=.9+.1*clamp(dot(painted,vec3(.2126,.7152,.0722)),0.,1.);
         // Include the maximum flow-phase stretch in the filter footprint.
         vec2 filter_dx=abs(dpdx)+1.5*abs(dFdx(wave.yz));
@@ -350,7 +359,8 @@ vec3 effect_material(vec3 painted) {
     float thickness;
     bool scene_valid=water_scene_sample(gl_FragCoord.xy/water_scene_extent,gl_FragCoord.z,
                                        view_position,normal_offset,nv,abs(dot(plane.xyz,eye)),
-                                       water_debug_view!=17,water_background,thickness);
+                                       water_debug_view!=17,water_debug_view==14 || water_debug_view==16,
+                                       water_background,thickness);
     vec3 transmittance=scene_valid?water_transmittance(thickness,nv):vec3(0);
     // Original art contributes only the stylised medium tint and ripple detail, never a fake bed.
 #ifdef OPENRAC_OCEAN_SPECTRUM
@@ -365,9 +375,10 @@ vec3 effect_material(vec3 painted) {
     vec3 fallback=gi_specular_fallback(cached.rgb*probe_gi_multiplier,nv,water_material.y);
     // Reflection comes from the viewing side of the interface, not the underwater fade band.
     // The actual displaced surface still anchors box-projected reflection rays.
+    vec3 reflection_normal=dot(surface_normal,eye)<0.?-surface_normal:surface_normal;
     vec3 reflection=water_debug_view==12
-        ?environment_specular(v_world,n,eye,roughness,water_material.y,fallback)
-        :environment_specular_surface(v_world,v_world+n*.5,n,eye,roughness,water_material.y,fallback);
+        ?environment_specular_surface_frame(v_world,v_world,reflection_normal,n,eye,dot(n,eye),roughness,vec3(water_material.y),fallback)
+        :environment_specular_surface_frame(v_world,v_world+n*.5,reflection_normal,n,eye,dot(n,eye),roughness,vec3(water_material.y),fallback);
     if(water_debug_view>=5 && water_debug_view<=11) {
         water_contact_coverage=1.;
         water_background_weight=vec3(0);
@@ -375,7 +386,7 @@ vec3 effect_material(vec3 painted) {
                       :water_debug_view==6?reflection*water_material.z
                       :water_debug_view==7?illumination
                       :water_debug_view==8?vec3(1)
-                      :water_debug_view==9?environment_specular_surface(v_world,v_world+n*.5,n,eye,roughness,water_material.y,vec3(0))
+                      :water_debug_view==9?environment_specular_surface_frame(v_world,v_world+n*.5,reflection_normal,n,eye,dot(n,eye),roughness,vec3(water_material.y),vec3(0))
                       :water_debug_view==10?fallback:cached.rgb/3.14159265;
         return probe_display(max(water_radiance,vec3(0)));
     }
@@ -424,5 +435,9 @@ vec3 effect_material(vec3 painted) {
     lit=mix(lit,vec3(.65,.8,.85)*illumination,foam_weight);
     water_background_weight*=1.-foam_weight;
     water_radiance=max(lit,vec3(0));
+    if(outside) {
+        water_composite_active=false;
+        return painted;
+    }
     return probe_display(water_radiance);
 }

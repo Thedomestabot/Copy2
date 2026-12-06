@@ -137,7 +137,11 @@ void func_L00_00277A88__game(void) {
     func_L00_00235FF8(1);
 }
 
-void func_001FD3E8__game(void) {}
+void func_001FD3E8__hooked(void) {}
+
+/* The hero's held pieces shown again each tick (update_hero_item_moby_flags, wrapped by world.c):
+ * no hero here. */
+void func_L00_00233950__game(void) {}
 
 /* The level's update: its mobys' collision queries, each a new stamp; how many found the queries
  * off (a creature finding no ground). */
@@ -215,6 +219,16 @@ void rac1_figure_hit_dropped(const char* what) {
 }
 
 int rac1_figure_owned(gaddr moby) {
+    (void)moby;
+    return 0;
+}
+
+int rac1_figure_alive(gaddr moby) {
+    (void)moby;
+    return 0;
+}
+
+int rac1_player_shot(gaddr moby) {
     (void)moby;
     return 0;
 }

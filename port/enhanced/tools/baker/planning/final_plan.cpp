@@ -18,6 +18,7 @@
 #include "enhanced/tools/baker/pipeline/bake_json.h"
 #include "enhanced/tools/baker/pipeline/coordinator_protocol.h"
 #include "enhanced/tools/baker/pipeline/stage_file.h"
+#include "enhanced/tools/baker/planning/coverage_hints.h"
 #include "enhanced/tools/baker/planning/region_plan.h"
 #include "enhanced/tools/baker/sources/activation.h"
 
@@ -88,7 +89,12 @@ json::Value planned_seeds(
 // Keeps floor evidence available independently of local allocations and generated interior lights.
 json::Value seed_plan(const ProbeBatchOptions& options, const json::Value& request) {
     const bool coverage = request["region_settings"]["enabled"].boolean();
-    const bool reflections = load_level_bake_profile(options.level_directory).environment.enabled;
+    const auto environment =
+        load_level_bake_profile(options.level_directory, options.level_overrides).environment;
+    const bool reflections =
+        environment.uses_floor_placement()
+        && (environment.require_full_coverage
+            || std::filesystem::is_regular_file(request["whitelist"].string()));
 
     // Sparse-only scenes need no gameplay when neither placement feature uses it.
     if (!coverage && !reflections) {
@@ -108,11 +114,14 @@ json::Value seed_plan(const ProbeBatchOptions& options, const json::Value& reque
     inputs["options"] = request["region_settings"];
     const auto query = bake_json::object_value(inputs);
     // Local allocation policy must not control reflection anchor density or availability.
-    const auto purpose = coverage ? RegionPlanPurpose::Coverage : RegionPlanPurpose::FloorAnchors;
+    const bool watershed =
+        coverage && std::filesystem::exists(options.output_directory / "interior-inference.json");
+    const auto purpose =
+        coverage && !watershed ? RegionPlanPurpose::Coverage : RegionPlanPurpose::FloorAnchors;
     auto plan = planned_seeds(options, query, purpose);
 
     // Disabling moby GI seeds must not remove the independent reflection floor anchors.
-    if (coverage && reflections && plan["moby_seeds"].items().empty()) {
+    if (coverage && !watershed && reflections && plan["moby_seeds"].items().empty()) {
         const auto anchors = planned_seeds(options, query, RegionPlanPurpose::FloorAnchors);
         auto fields = plan.members();
         fields["floor_anchors"] = anchors["moby_seeds"];
@@ -237,6 +246,9 @@ std::string transport_regions(const json::Value& plan) {
         if (!region["lattice_bounds"].is_null()) {
             fields["lattice_bounds"] = region["lattice_bounds"];
         }
+        if (region["authored"].boolean()) {
+            fields["authored"] = region["authored"];
+        }
 
         // JSON elements are separated without a trailing comma.
         if (result.size() > 1) {
@@ -299,14 +311,56 @@ json::Value complete_report(const ProbeBatchOptions& options, const json::Value&
 
     validate_metadata(request);
     auto fields = seed_plan(options, request).members();
-    const auto count = fields.at("regions").items().size();
+    auto regions = fields.at("regions").items();
+    if (settings["enabled"].boolean()) {
+        for (const auto& region : settings["authored"].items()) {
+            const auto& bounds = region["bounds"];
+            const auto axes = spacing(region["spacing"]);
+            if (bounds.items().size() != 6) {
+                throw std::runtime_error("authored probe bounds require six coordinates");
+            }
+            double probes = 1;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                const auto& lo = bounds[axis];
+                const auto& hi = bounds[axis + 3];
+                if (!lo.is_number() || !hi.is_number() || !std::isfinite(lo.number())
+                    || !std::isfinite(hi.number()) || hi.number() - lo.number() < 2 * axes[axis]) {
+                    throw std::runtime_error("invalid authored probe volume extent");
+                }
+                probes *=
+                    std::ceil(hi.number() / axes[axis]) - std::floor(lo.number() / axes[axis]) + 1;
+            }
+            if (probes > settings["max_probes"].number()) {
+                throw std::runtime_error("authored probe volume exceeds the per-region budget");
+            }
+            regions.push_back(
+                bake_json::object_value(
+                    {{"bounds", bounds},
+                     {"spacing", region["spacing"]},
+                     {"authored", parsed("true")}}
+                )
+            );
+        }
+    }
+    std::string region_json = "[";
+    for (const auto& region : regions) {
+        if (region_json.size() > 1) {
+            region_json += ',';
+        }
+        region_json += bake_json::json_text(region);
+    }
+    fields["regions"] = parsed(region_json + ']');
 
     // Runtime capacity and the configured level cap both bound final allocations.
-    if (count > coordinator_integer(settings["max_regions"], 1024)) {
+    if (regions.size() > coordinator_integer(settings["max_regions"], 1024)) {
         throw std::runtime_error("planned dense regions exceed the runtime region limit");
     }
 
     fields["region_settings"] = settings;
+    if (!settings["coverage_hints"].items().empty()) {
+        fields["gi_hint_fit_version"] = parsed(std::to_string(kGiHintFitVersion));
+    }
+    fields["placement_algorithm"] = parsed("5");
     fields["bake_profile"] = request["profile"];
     fields["scene_hash"] = request["scene_hash"];
     fields["emission"] = request["emission"];
@@ -320,6 +374,7 @@ Result<std::string> prepare_final_plan(
     // Source, protocol and filesystem failures cross the public boundary as one error.
     try {
         const profiling::Zone timing("Assemble final bake plan");
+        validate_gi_hints(request["region_settings"]["coverage_hints"]);
         const auto report = complete_report(options, request);
         const auto& settings = request["region_settings"];
         const auto& regions = report["regions"];
@@ -335,12 +390,28 @@ Result<std::string> prepare_final_plan(
             {"scene_hash", request["scene_hash"]},
             {"regions", parsed(transport_regions(report))},
             {"adaptive_density", density},
+            {"island_policy",
+             bake_json::object_value(
+                 {{"enabled", settings["enabled"]},
+                  {"spacing", request["profile"]["dense_spacing"]},
+                  {"maximum_probes", settings["max_probes"]},
+                  {"maximum_regions", settings["max_regions"]},
+                  {"coarse_padding", settings["coarse_padding"]},
+                  {"coarse_bounds", settings["coarse_bounds"]}}
+             )},
             {"registration",
              bake_json::object_value(
                  {{"bake_profile", request["profile"]}, {"emission", request["emission"]}}
              )},
             {"coarse", request["coarse"]}
         };
+
+        if (!settings["coverage_hints"].items().empty()) {
+            if (!settings["enabled"].boolean()) {
+                throw std::runtime_error("GI coverage hints require enabled dense regions");
+            }
+            fields["coverage_hints"] = settings["coverage_hints"];
+        }
 
         // Coarse bounds are optional, preserving the scene-wide fallback for empty local plans.
         if (!bounds.empty()) {

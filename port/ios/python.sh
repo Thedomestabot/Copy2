@@ -19,9 +19,9 @@
 #                                           build/utils.sh does for an Xcode project)
 #   python/lib/python3.x                    the standard library, without its tests and the
 #                                           modules no phone runs (Tk, IDLE, pip's installer)
-#   python/openrac                          tools/extractor.py, tools/openrac_common and editor/,
+#   python/openrac                          tools/extractor.py, tools/openrac_common and extractor/,
 #                                           with the files of the repository they read
-#                                           (games/*/game.json, the game's lighting profiles)
+#                                           (games/*/game.json, the game's lighting/water profiles)
 #                                           and the STANDALONE note that marks their root
 #
 # The frameworks are signed by sign.sh with the program.
@@ -83,12 +83,13 @@ done
 # OpenRAC's scripts, at their places in the repository: the scripts find the repository's files
 # from their own (paths.repo_root, games.py, mobys.py).
 scripts="$bundle/python/openrac"
-mkdir -p "$scripts/tools" "$scripts/editor" "$scripts/games" "$scripts/port/enhanced/lighting/profiles"
+mkdir -p "$scripts/tools" "$scripts/extractor" "$scripts/games" \
+  "$scripts/port/enhanced/lighting/profiles" "$scripts/port/enhanced/water/profiles"
 cp "$repo/tools/extractor.py" "$scripts/tools/"
 rsync -a --exclude __pycache__ --exclude 'test_*' "$repo/tools/openrac_common" "$scripts/tools/"
 rsync -a --exclude __pycache__ --exclude 'test_*' \
   --include '*/' --include '*.py' --include '*.tsv' --include '*.json' --exclude '*' \
-  --prune-empty-dirs "$repo/editor/" "$scripts/editor/"
+  --prune-empty-dirs "$repo/extractor/" "$scripts/extractor/"
 # The note that makes the folder a copy of OpenRAC's tools (openrac_common/paths.py repo_root), as
 # a desktop's standalone copy has (tools/bundle_standalone.py).
 printf 'OpenRAC: the setup scripts of an iOS app (port/ios/python.sh), for %s %s.\n' "$game" "$version" \
@@ -97,9 +98,17 @@ for catalogue in "$repo"/games/*/game.json; do
   mkdir -p "$scripts/games/$(basename "$(dirname "$catalogue")")"
   cp "$catalogue" "$scripts/games/$(basename "$(dirname "$catalogue")")/"
 done
-for profile in "$game" "$game-$version"; do
+profiles="$game $game-$version"
+if [ "$game" = "rac2" ]; then
+  # Going Commando's PAL and v2.00 releases share v1.01's reviewed profiles (extractor/enhanced/profiles.py).
+  profiles="$profiles rac2-ntsc"
+fi
+for profile in $profiles; do
   if [ -d "$repo/port/enhanced/lighting/profiles/$profile" ]; then
     rsync -a "$repo/port/enhanced/lighting/profiles/$profile" "$scripts/port/enhanced/lighting/profiles/"
+  fi
+  if [ -d "$repo/port/enhanced/water/profiles/$profile" ]; then
+    rsync -a "$repo/port/enhanced/water/profiles/$profile" "$scripts/port/enhanced/water/profiles/"
   fi
 done
 

@@ -6,7 +6,9 @@
 #include <iterator>
 #include <string>
 
+#include "common/json.h"
 #include "game/common/settings.h"
+#include "scene/level.h"
 #include "tests/check.h"
 
 namespace {
@@ -33,10 +35,33 @@ void test_temporal_settings(const std::filesystem::path& file) {
     std::ofstream(file) << "temporal_quality = unsupported\ntemporal_sharpness = nan\nmotion_blur "
                            "= invalid\nmotion_blur_strength = nan\n";
     settings::load(file);
-    CHECK(settings::get().temporal_quality == renderer::TemporalQuality::Quality);
+    CHECK(settings::get().temporal_quality == settings::Settings{}.temporal_quality);
     CHECK(settings::get().temporal_sharpness == .2f);
     CHECK(settings::get().motion_blur);
     CHECK(settings::get().motion_blur_strength == .5f);
+    CHECK(!settings::get().motion_blur_settings.quality);
+    for (const bool quality : {true, false}) {
+        std::ofstream(file) << "motion_blur_quality = " << (quality ? "quality" : "performance")
+                            << "\n";
+        settings::load(file);
+        CHECK(settings::get().motion_blur_settings.quality == quality);
+        settings::save();
+        settings::load(file);
+        CHECK(settings::get().motion_blur_settings.quality == quality);
+    }
+}
+
+// Every Draw distance step survives a save and a load, Unlimited (0) too.
+void test_draw_distance(const std::filesystem::path& file) {
+    using namespace openrac;
+    for (const int value : settings::kDrawDistances) {
+        std::ofstream(file) << "draw_distance = " << value << "\n";
+        settings::load(file);
+        CHECK(settings::get().draw_distance == value);
+        settings::save();
+        settings::load(file);
+        CHECK(settings::get().draw_distance == value);
+    }
 }
 
 void test_lily_momentum(const std::filesystem::path& file) {
@@ -74,7 +99,7 @@ void test_hdr_settings(const std::filesystem::path& file) {
         CHECK(settings::get().hdr == static_cast<hdr::Mode>(n));
         CHECK(settings::get().hdr_paper_white == 250 && settings::get().hdr_peak == 1400);
     }
-    // The launcher's word over the file's, and another word changes nothing.
+    // OPENRAC_HDR's word over the file's, and another word changes nothing.
     CHECK(settings::set_hdr_mode("off") && settings::get().hdr == hdr::Mode::Off);
     CHECK(settings::set_hdr_mode("on") && settings::get().hdr == hdr::Mode::On);
     CHECK(!settings::set_hdr_mode("bright") && settings::get().hdr == hdr::Mode::On);
@@ -86,6 +111,32 @@ void test_hdr_settings(const std::filesystem::path& file) {
     settings::load(file);
     CHECK(settings::get().hdr == hdr::Mode::Off);
     CHECK(settings::get().hdr_paper_white == 0 && settings::get().hdr_peak == 0);
+    // The look's sliders: the plain HDR look by default, kept through a save, the default when
+    // out of range.
+    std::ofstream(file) << "vsync = on\n";
+    settings::load(file);
+    CHECK(settings::get().hdr_highlights == 100 && settings::get().hdr_sdr_hue == 0);
+    CHECK(settings::get().hdr_sdr_chroma == 0 && settings::get().hdr_blowout == 0);
+    std::ofstream(file) << "hdr_highlights = 40\nhdr_sdr_hue = 70\nhdr_sdr_chroma = 30\n"
+                        << "hdr_blowout = 100\n";
+    settings::load(file);
+    settings::save();
+    settings::load(file);
+    CHECK(settings::get().hdr_highlights == 40 && settings::get().hdr_sdr_hue == 70);
+    CHECK(settings::get().hdr_sdr_chroma == 30 && settings::get().hdr_blowout == 100);
+    std::ofstream(file) << "hdr_highlights = 120\nhdr_sdr_hue = -1\nhdr_blowout = soft\n";
+    settings::load(file);
+    CHECK(settings::get().hdr_highlights == 100 && settings::get().hdr_sdr_hue == 0);
+    CHECK(settings::get().hdr_blowout == 0);
+    // The menu's size: kept through a save, Auto (100) when out of range.
+    std::ofstream(file) << "menu_size = 125\n";
+    settings::load(file);
+    settings::save();
+    settings::load(file);
+    CHECK(settings::get().menu_size == 125);
+    std::ofstream(file) << "menu_size = 900\n";
+    settings::load(file);
+    CHECK(settings::get().menu_size == 100);
 }
 
 void test_reset_enhanced() {
@@ -102,8 +153,15 @@ void test_reset_enhanced() {
     s.agx_preview = false;
     s.agx_exposure = 2;
     s.agx_brightness = 1;
-    s.sun_direction_override = true;
+    s.sun_light.direction_override = true;
+    s.sun_light.colour_override = true;
+    s.sun_light.colour = {.25f, .5f, .75f};
+    s.sun_light.intensity = 2.f;
+    s.fill_light.direction_override = true;
+    s.fill_light.colour_override = true;
+    s.fill_light.intensity = 3.f;
     s.probe_spheres = true;
+    s.transparent_back_faces_first = true;
     s.motion_blur = false;
     s.motion_blur_settings.samples = 64;
     s.lily_momentum = .8f;
@@ -111,12 +169,91 @@ void test_reset_enhanced() {
     CHECK(s.enhanced_rendering && s.enhanced_graphics);
     CHECK(s.volume == 37 && s.render_scale == 75 && s.frame_cap == 144);
     CHECK(s.texture_filter == renderer::TextureFilter::EdgeAware);
-    CHECK(s.shadow_quality == renderer::ShadowQuality::High);
+    CHECK(s.shadow_quality == settings::Settings{}.shadow_quality);
     CHECK(s.volumetric_quality == renderer::VolumetricQuality::Off);
     CHECK(s.agx_preview && s.agx_exposure == .25f && s.agx_brightness == .5f);
-    CHECK(!s.sun_direction_override && !s.probe_spheres);
+    CHECK(!s.sun_light.direction_override && !s.probe_spheres);
+    CHECK(!s.transparent_back_faces_first);
+    CHECK(!s.sun_light.direct_colour());
+    CHECK(s.sun_light.colour == settings::Settings{}.sun_light.colour);
+    CHECK(s.sun_light.intensity == 1.f);
+    CHECK(!s.fill_light.travel_direction() && !s.fill_light.direct_colour());
+    CHECK(s.fill_light.intensity == 1.f);
     CHECK(s.motion_blur && s.motion_blur_settings.samples == 16);
     CHECK(s.lily_momentum == .25f);
+}
+
+// The presets set the costly options together and leave the other settings alone.
+void test_enhanced_presets() {
+    using namespace openrac;
+    settings::Settings s;
+    s.render_scale = 50;
+    s.gtao_settings.half_resolution = false;
+    s.volumetric_quality = renderer::VolumetricQuality::High;
+
+    // A new file starts at a preset: Medium where the GPU is a low-power one, High elsewhere.
+    CHECK(
+        settings::Settings{}.enhanced_preset()
+        == (settings::kHandheldDefaults ? settings::EnhancedPreset::Medium
+                                        : settings::EnhancedPreset::High)
+    );
+
+    // Each preset sets its options and is then the one the settings match.
+    for (const auto preset :
+         {settings::EnhancedPreset::Low,
+          settings::EnhancedPreset::Medium,
+          settings::EnhancedPreset::High}) {
+        s.early_lighting_quality = renderer::EarlyLightingQuality::High;
+        s.apply_enhanced_preset(preset);
+        CHECK(s.enhanced_preset() == preset);
+        CHECK(s.render_scale == (preset == settings::EnhancedPreset::Low ? 75 : 100));
+        CHECK(s.early_lighting_quality == renderer::EarlyLightingQuality::Normal);
+    }
+
+    s.apply_enhanced_preset(settings::EnhancedPreset::Low);
+    CHECK(s.temporal_quality == renderer::TemporalQuality::Performance);
+    CHECK(s.shadow_quality == renderer::ShadowQuality::Low);
+    CHECK(s.shadow_filter == renderer::ShadowFilter::Fast);
+    CHECK(s.gtao_settings.quality == renderer::GtaoQuality::Low);
+    CHECK(!s.motion_blur);
+    CHECK(s.effects_detail == renderer::render_opt::EffectsDetail::Low);
+
+    // What a preset does not cover stays as the player set it.
+    CHECK(s.gtao && s.enhanced_shadows && s.agx_preview);
+    CHECK(!s.gtao_settings.half_resolution);
+    CHECK(s.volumetric_quality == renderer::VolumetricQuality::High);
+
+    // Any other mix is Custom, and applying Custom changes nothing.
+    s.render_scale = 50;
+    CHECK(s.enhanced_preset() == settings::EnhancedPreset::Custom);
+    s.apply_enhanced_preset(settings::EnhancedPreset::Custom);
+    CHECK(s.render_scale == 50);
+    CHECK(s.shadow_quality == renderer::ShadowQuality::Low);
+}
+
+// A file from before effects detail takes the detail of the preset its other values match.
+void test_effects_detail_default(const std::filesystem::path& file) {
+    using namespace openrac;
+    std::ofstream(
+        file
+    ) << "render_scale = 50\ntemporal_quality = performance\nshadow_quality = low\n"
+      << "shadow_filter = fast\ngtao_quality = low\nmotion_blur = 0\n"
+      << "texture_filter = normal\n";
+    settings::load(file);
+    CHECK(settings::get().effects_detail == renderer::render_opt::EffectsDetail::Low);
+    CHECK(settings::get().render_scale == 50);
+    CHECK(settings::get().enhanced_preset() == settings::EnhancedPreset::Custom);
+    settings::get().apply_enhanced_preset(settings::EnhancedPreset::Low);
+    settings::save();
+    settings::load(file);
+    CHECK(settings::get().render_scale == 75);
+    CHECK(settings::get().enhanced_preset() == settings::EnhancedPreset::Low);
+    CHECK(settings::get().early_lighting_quality == renderer::EarlyLightingQuality::Normal);
+    settings::get().early_lighting_quality = renderer::EarlyLightingQuality::High;
+    CHECK(settings::get().enhanced_preset() == settings::EnhancedPreset::Custom);
+    settings::save();
+    settings::load(file);
+    CHECK(settings::get().early_lighting_quality == renderer::EarlyLightingQuality::High);
 }
 
 void test_agx_preview(const std::filesystem::path& file) {
@@ -197,6 +334,15 @@ void test_volumetric_quality(const std::filesystem::path& file) {
         settings::load(file);
         CHECK(settings::get().volumetric_quality == static_cast<renderer::VolumetricQuality>(n));
     }
+    std::ofstream(file) << "volumetric_quality = low\n";
+    settings::load(file);
+    CHECK(settings::get().volumetric_quality == renderer::VolumetricQuality::Medium);
+    settings::save();
+    {
+        std::ifstream saved(file);
+        const std::string text{std::istreambuf_iterator<char>(saved), {}};
+        CHECK(text.find("volumetric_quality = medium\n") != std::string::npos);
+    }
     std::ofstream(file) << "volumetric_quality = invalid\n";
     settings::load(file);
     CHECK(settings::get().volumetric_quality == renderer::VolumetricQuality::Off);
@@ -207,7 +353,22 @@ void test_volumetric_quality(const std::filesystem::path& file) {
 
 void test_shadow_quality(const std::filesystem::path& file) {
     using namespace openrac;
-    CHECK(settings::Settings{}.shadow_quality == renderer::ShadowQuality::High);
+    // Low-power GPUs (Android, Apple Silicon) start at Medium.
+    CHECK(
+        settings::Settings{}.shadow_quality
+        == (settings::kHandheldDefaults ? renderer::ShadowQuality::Medium
+                                        : renderer::ShadowQuality::High)
+    );
+    for (const auto filter : {renderer::ShadowFilter::Fast, renderer::ShadowFilter::Soft}) {
+        std::ofstream(file) << "shadow_filter = "
+                            << renderer::kShadowFilterKeys[static_cast<int>(filter)] << "\n";
+        settings::load(file);
+        CHECK(settings::get().shadow_filter == filter);
+        settings::save();
+        settings::load(file);
+        CHECK(settings::get().shadow_filter == filter);
+    }
+    settings::get().shadow_filter = renderer::ShadowFilter::Soft;
     for (std::size_t n = 0; n < std::size(renderer::kShadowQualityKeys); ++n) {
         std::ofstream(file) << "shadow_quality = " << renderer::kShadowQualityKeys[n] << "\n";
         settings::load(file);
@@ -218,33 +379,86 @@ void test_shadow_quality(const std::filesystem::path& file) {
     }
     std::ofstream(file) << "shadow_quality = invalid\n";
     settings::load(file);
-    CHECK(settings::get().shadow_quality == renderer::ShadowQuality::High);
+    CHECK(settings::get().shadow_quality == settings::Settings{}.shadow_quality);
 }
 
 void test_sunlight_settings(const std::filesystem::path& file) {
     namespace settings = openrac::settings;
-    CHECK(!settings::Settings{}.sunlight_direction());
-    std::ofstream(file) << "sun_direction_override = 1\nsun_azimuth = 90\nsun_elevation = 0\n";
+    CHECK(!settings::Settings{}.sun_light.travel_direction());
+    CHECK(!settings::Settings{}.sun_light.direct_colour());
+    std::ofstream(file) << "sun_direction_override = 1\nsun_azimuth = 90\nsun_elevation = 0\n"
+                           "sun_colour_override = 1\nsun_colour_r = 0\nsun_colour_g = 0.5\n"
+                           "sun_colour_b = 0.75\nsun_intensity = 2.25\nsun_shadow_distance = 420\n"
+                           "fill_direction_override = 1\nfill_azimuth = 0\nfill_elevation = -90\n"
+                           "fill_colour_override = 1\nfill_colour_r = 0.125\nfill_colour_g = 0.25\n"
+                           "fill_colour_b = 1\nfill_intensity = 0.5\nfill_shadow_distance = 320\n";
     settings::load(file);
-    auto direction = settings::get().sunlight_direction();
+    auto direction = settings::get().sun_light.travel_direction();
     CHECK(direction.has_value());
     CHECK(std::abs((*direction)[0]) < 1e-6f);
     CHECK(std::abs((*direction)[1] + 1.f) < 1e-6f);
     CHECK(std::abs((*direction)[2]) < 1e-6f);
-    settings::get().sun_elevation = 90;
+    settings::get().sun_light.elevation = 90;
     settings::save();
     settings::load(file);
-    CHECK(settings::get().sun_direction_override);
-    CHECK(settings::get().sun_azimuth == 90);
-    direction = settings::get().sunlight_direction();
+    CHECK(settings::get().sun_light.direction_override);
+    CHECK(settings::get().sun_light.azimuth == 90);
+    CHECK((settings::get().sun_light.direct_colour() == std::array{0.f, .5f, .75f}));
+    CHECK(settings::get().sun_light.intensity == 2.25f);
+    CHECK(settings::get().sun_light.shadow_distance == 420.f);
+    const auto& fill = settings::get().fill_light;
+    CHECK(fill.intensity == .5f);
+    CHECK(fill.shadow_distance == 320.f);
+    CHECK((fill.direct_colour() == std::array{.125f, .25f, 1.f}));
+    const auto fill_direction = fill.travel_direction();
+    CHECK(fill_direction.has_value());
+    CHECK(std::abs((*fill_direction)[2] - 1.f) < 1e-6f);
+    direction = settings::get().sun_light.travel_direction();
     CHECK(std::abs((*direction)[2] + 1.f) < 1e-6f);
-    settings::get().sun_direction_override = false;
-    CHECK(!settings::get().sunlight_direction());
-    std::ofstream(file) << "sun_direction_override = bad\nsun_azimuth = nan\nsun_elevation = 91\n";
+    settings::get().sun_light.direction_override = false;
+    CHECK(!settings::get().sun_light.travel_direction());
+    std::ofstream(file) << "sun_direction_override = bad\nsun_azimuth = nan\nsun_elevation = 91\n"
+                           "sun_colour_override = 1\nsun_colour_r = nan\nsun_colour_g = -1\n"
+                           "sun_colour_b = 2\nsun_intensity = nan\nfill_intensity = 9\n"
+                           "sun_shadow_distance = -1\nfill_shadow_distance = level\n";
     settings::load(file);
-    CHECK(!settings::get().sun_direction_override);
-    CHECK(settings::get().sun_azimuth == 0);
-    CHECK(settings::get().sun_elevation == 45);
+    CHECK(!settings::get().sun_light.direction_override);
+    CHECK(settings::get().sun_light.azimuth == 0);
+    CHECK(settings::get().sun_light.elevation == 45);
+    CHECK((settings::get().sun_light.direct_colour() == std::array{1.f, 1.f, 1.f}));
+    CHECK(settings::get().sun_light.intensity == 1.f);
+    CHECK(settings::get().fill_light.intensity == 1.f);
+    CHECK(!settings::get().sun_light.shadow_distance);
+    CHECK(!settings::get().fill_light.shadow_distance);
+}
+
+void test_directional_light_profile_copy() {
+    using namespace openrac;
+    scene::LevelData level;
+    level.fill_light = true;
+    level.directional_lights[0].colour = renderer::Vec3{.5f, 0.f, 1.f};
+    level.directional_lights[0].intensity = 8.f;
+    level.directional_lights[0].shadow_distance = 384.f;
+    level.directional_lights[1].shadow_distance = 256.f;
+    settings::DirectionalLightSettings main, fill;
+    fill.intensity = 4.5f;
+    fill.colour_override = true;
+    fill.colour = {.25f, 0.f, 1.f};
+    fill.direction_override = true;
+    fill.elevation = 90;
+    fill.shadow_distance = 320.f;
+    json::Value profile;
+    std::string error;
+    CHECK(json::parse(settings::directional_lights_json(level, main, fill), profile, error));
+    CHECK(profile["fill_light"].boolean());
+    CHECK(profile["main"]["intensity"].number() == 8);
+    CHECK(profile["main"]["colour"][0].number() == .5);
+    CHECK(profile["main"]["direction"].is_null());
+    CHECK(profile["main"]["shadow_distance"].number() == 384);
+    CHECK(profile["fill"]["intensity"].number() == 4.5);
+    CHECK(profile["fill"]["colour"][0].number() == .25);
+    CHECK(profile["fill"]["direction"][2].number() == -1);
+    CHECK(profile["fill"]["shadow_distance"].number() == 320);
 }
 
 // Persists all counter modes, wraps both directions and accepts existing boolean settings.
@@ -398,6 +612,12 @@ void test_menu_bar_key(const std::filesystem::path& file) {
     std::ofstream(file) << "menu_bar_key = \n";
     settings::load(file);
     CHECK(settings::get().menu_bar_key == "`");
+    // The texture pack's key: Ctrl+F2 unless the file names another, which a save keeps.
+    CHECK(settings::get().texture_pack_key == "Ctrl+F2");
+    settings::get().texture_pack_key = "F7";
+    settings::save();
+    settings::load(file);
+    CHECK(settings::get().texture_pack_key == "F7");
     // The controller button: Start+Select by default, any name kept, "none" too.
     CHECK(settings::get().menu_bar_button == "start+back");
     settings::get().menu_bar_button = "none";
@@ -443,16 +663,19 @@ int main() {
     settings::load(file);
     CHECK(settings::get().ceiling_area_lights);
     CHECK(settings::get().medial_axis_debug);
-    CHECK(settings::get().temporal_quality == renderer::TemporalQuality::Quality);
+    CHECK(settings::get().temporal_quality == settings::Settings{}.temporal_quality);
     test_temporal_settings(file);
     test_lily_momentum(file);
     test_hdr_settings(file);
     test_reset_enhanced();
+    test_enhanced_presets();
+    test_effects_detail_default(file);
     test_agx_preview(file);
     test_motion_blur_tuning(file);
     test_shadow_quality(file);
     test_volumetric_quality(file);
     test_sunlight_settings(file);
+    test_directional_light_profile_copy();
     test_frame_counter_modes(file);
     test_gpu_breadcrumbs_setting(file);
     test_game_options_load_from_the_file(file);
@@ -460,6 +683,7 @@ int main() {
     test_bindings_survive_a_save(file);
     test_first_start_display(file);
     test_menu_bar_key(file);
+    test_draw_distance(file);
     CHECK(settings::get().texture_filter == renderer::TextureFilter::EdgeAware);
     CHECK(settings::get().anisotropy == 0);
     CHECK(settings::get().anisotropy_samples(true) == 4);
@@ -507,12 +731,6 @@ int main() {
     CHECK(settings::get().enhanced_graphics);
     CHECK(settings::get().enhanced_shadows);
     CHECK(!settings::get().probe_spheres);
-    CHECK(settings::get().rim_shadow_lift);
-    CHECK(settings::get().rim_lift_exponent == 0.09f);
-    CHECK(settings::get().rim_lift_max_gain == 7.1f);
-    CHECK(settings::get().rim_light);
-    CHECK(settings::get().rim_light_strength == 0.30f);
-    CHECK(settings::get().rim_light_falloff == 6.46f);
     CHECK(settings::get().probe_gi_multiplier == 1.0f);
     CHECK(settings::get().probe_normal_bias == 0.5f);
     CHECK(settings::get().probe_view_bias == 0.5f);
@@ -541,12 +759,6 @@ int main() {
     options.probe_spheres = true;
     options.environment_probe_debug = true;
     CHECK(options.probe_normal_bias == 0.5f && options.probe_view_bias == 0.5f);
-    options.rim_shadow_lift = false;
-    options.rim_lift_exponent = 0.09f;
-    options.rim_lift_max_gain = 8.0f;
-    options.rim_light = false;
-    options.rim_light_strength = 0.4f;
-    options.rim_light_falloff = 6.0f;
     options.probe_gi_multiplier = 2.5f;
     options.probe_normal_bias = 0.25f;
     options.probe_view_bias = 1.25f;
@@ -558,12 +770,6 @@ int main() {
     CHECK(options.probe_spheres);
     CHECK(options.environment_probe_debug);
     CHECK(!options.enhanced_shadows);
-    CHECK(!options.rim_shadow_lift);
-    CHECK(options.rim_lift_exponent == 0.09f);
-    CHECK(options.rim_lift_max_gain == 8.0f);
-    CHECK(!options.rim_light);
-    CHECK(options.rim_light_strength == 0.4f);
-    CHECK(options.rim_light_falloff == 6.0f);
     CHECK(options.probe_gi_multiplier == 2.5f);
     CHECK(options.probe_normal_bias == 0.25f);
     CHECK(options.probe_view_bias == 1.25f);
@@ -578,20 +784,6 @@ int main() {
     settings::save();
     settings::load(file);
     CHECK(options.enhanced_shadows);
-    std::ofstream(file) << "rim_light = bad\nrim_light_strength = nan\n"
-                           "rim_light_strength = -1\nrim_light_strength = 2\n"
-                           "rim_light_falloff = inf\nrim_light_falloff = 0\n"
-                           "rim_light_falloff = 9\nrim_shadow_lift = bad\n"
-                           "rim_lift_exponent = nan\nrim_lift_exponent = 0\n"
-                           "rim_lift_exponent = 2\nrim_lift_max_gain = inf\n"
-                           "rim_lift_max_gain = 0\nrim_lift_max_gain = 17\n";
-    settings::load(file);
-    CHECK(options.rim_shadow_lift);
-    CHECK(options.rim_lift_exponent == 0.09f);
-    CHECK(options.rim_lift_max_gain == 7.1f);
-    CHECK(options.rim_light);
-    CHECK(options.rim_light_strength == 0.30f);
-    CHECK(options.rim_light_falloff == 6.46f);
     std::ofstream(file) << "probe_gi_multiplier = nan\nprobe_gi_multiplier = 6\n"
                            "probe_gi_multiplier = -1\n";
     settings::load(file);
@@ -615,7 +807,10 @@ int main() {
         CHECK(options.probe_normal_bias == bias);
         CHECK(options.probe_view_bias == 2.0f - bias);
     }
-    for (auto quality : {renderer::GtaoQuality::Quality, renderer::GtaoQuality::Performance}) {
+    for (auto quality :
+         {renderer::GtaoQuality::Quality,
+          renderer::GtaoQuality::Low,
+          renderer::GtaoQuality::Performance}) {
         options.gtao_settings.quality = quality;
         settings::save();
         settings::load(file);
