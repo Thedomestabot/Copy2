@@ -86,7 +86,8 @@ jobs:
           fi
           (cd build/ios/ipa && shasum -a 256 "$(basename "$ipa")" > "$(basename "$ipa").sha256")
           du -h "$ipa"
-      - uses: ./.github/actions/compiler-cache/save
+      - if: success() || failure()
+        uses: ./.github/actions/compiler-cache/save
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openrac-ios

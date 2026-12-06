@@ -293,7 +293,7 @@ struct Run {
     UIStackView* stack = [[UIStackView alloc]
         initWithArrangedSubviews:@[ title, self.message, self.status, self.progress, buttons ]];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.alignment = UILayoutConstraintAxisLeading;
+    stack.alignment = UIStackViewAlignmentLeading;
     stack.spacing = 16;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     UIScrollView* scroll = [[UIScrollView alloc] init];
