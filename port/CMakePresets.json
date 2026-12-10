@@ -87,13 +87,13 @@
     {
       "name": "ios-base",
       "hidden": true,
-      "displayName": "iOS, arm64, iOS 17 and later, MoltenVK at $OPENRAC_MOLTENVK_XCFRAMEWORK (docs/port/IOS.md)",
+      "displayName": "iOS, arm64, iOS 16.6 and later, MoltenVK at $OPENRAC_MOLTENVK_XCFRAMEWORK (docs/port/IOS.md)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_SYSTEM_NAME": "iOS",
         "CMAKE_OSX_ARCHITECTURES": "arm64",
-        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.0",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "16.6",
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "OPENRAC_STATIC_SDL": "ON",
         "OPENRAC_TRACY": "OFF",
