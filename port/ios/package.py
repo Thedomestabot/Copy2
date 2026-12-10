@@ -20,7 +20,7 @@ subprocess.run(["xcrun", "--sdk", "macosx", "swift", str(here / "make_assets.swi
                 str(root / "launcher/src-tauri/icons/icon.png"), str(catalogue)], check=True)
 partial = build / "ios-assets/icons.plist"
 subprocess.run(["xcrun", "actool", "--compile", str(app), "--platform", "iphoneos",
-                "--minimum-deployment-target", "17.0", "--target-device", "iphone", "--target-device", "ipad",
+                "--minimum-deployment-target", "16.6", "--target-device", "iphone", "--target-device", "ipad",
                 "--app-icon", "AppIcon", "--output-partial-info-plist", str(partial), str(catalogue)], check=True)
 info = app / "Info.plist"
 metadata = plistlib.loads(info.read_bytes())
@@ -30,7 +30,7 @@ sdk_build = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-b
 xcode = subprocess.check_output(["xcodebuild", "-version"], text=True).splitlines()
 version = xcode[0].split()[-1].split(".")
 metadata.update({
-    "CFBundleSupportedPlatforms": ["iPhoneOS"], "MinimumOSVersion": "17.0",
+    "CFBundleSupportedPlatforms": ["iPhoneOS"], "MinimumOSVersion": "16.6",
     "DTPlatformName": "iphoneos", "DTPlatformVersion": sdk, "DTSDKName": "iphoneos" + sdk,
     "DTSDKBuild": sdk_build, "DTPlatformBuild": sdk_build,
     "DTXcode": f"{int(version[0]):02d}{int(version[1]):01d}0", "DTXcodeBuild": xcode[1].split()[-1],
