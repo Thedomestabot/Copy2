@@ -50,7 +50,10 @@ endif()
 # macOS: Apple's libc++ before macOS 13.3 has no floating-point std::to_chars, which std::format
 # needs. Its availability markup is off and common/apple_to_chars.cpp supplies them, with the rest
 # of what that turns on and macOS 12 lacks.
-if(APPLE)
+# iOS keeps the markup: the app runs on iOS 16.6, which has floating-point to_chars (16.3) but not,
+# for one, std::pmr (17). With the markup off, such a use builds and then the app quits at launch
+# with "Symbol not found" in libc++; with it on, the build stops at the line that needs it.
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   add_compile_definitions(_LIBCPP_DISABLE_AVAILABILITY)
 endif()
 
@@ -136,7 +139,7 @@ add_library(openrac_common STATIC
   "${OPENRAC_BUILD_INFO}"
 )
 add_dependencies(openrac_common openrac_build_info)
-if(APPLE)
+if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   target_sources(openrac_common PRIVATE common/apple_to_chars.cpp)
 endif()
 target_include_directories(openrac_common PUBLIC .)
