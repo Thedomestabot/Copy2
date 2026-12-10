@@ -7,7 +7,7 @@ It's not on the App Store. There are two ways to get it on your iPhone or iPad:
 
 ## What you need
 
-- **iOS 17 or newer.**
+- **iOS 16.6 or newer.**
 - **Your own disc image** as a `.iso`:
   - `rac2-ntsc2` (default): *Going Commando* NTSC-U v2.00 Greatest Hits (`SCUS_972.68`)
   - `rac2-ntsc`: *Going Commando* NTSC-U v1.01 (`SCUS_972.68`)

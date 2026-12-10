@@ -20,6 +20,10 @@ include_guard(GLOBAL)
 
 set(OPENRAC_IOS ON)
 add_compile_definitions(OPENRAC_IOS=1)
+# The app runs on iOS 16.6, older than the SDK it is built with: an iOS 17 or later UIKit,
+# Foundation or Metal call in the port's own Objective-C++ without an @available check would
+# build cleanly and then crash on an iOS 16 device. Stop the build instead.
+add_compile_options("$<$<COMPILE_LANGUAGE:OBJCXX>:-Werror=unguarded-availability-new>")
 
 if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
   message(FATAL_ERROR "OpenRAC's iOS build is arm64 only (game memory is a 4 GB reservation)")

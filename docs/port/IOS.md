@@ -2,8 +2,11 @@
 
 OpenRAC runs on iPhones and iPads with:
 
-- a 64-bit Apple GPU with Metal (every device iOS 17 runs on),
-- iOS or iPadOS 17 or newer.
+- a 64-bit Apple GPU with Metal (every device iOS 16 runs on),
+- iOS or iPadOS 16.6 or newer.
+
+The iPhone 8, 8 Plus and X (A11) run iOS 16 but not 17. They are the oldest and
+slowest devices the app installs on, and the least tested.
 
 There is no emulation. The app holds the same translated game code as the
 desktop build, compiled with Xcode's iOS SDK, and the game data comes from
