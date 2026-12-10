@@ -48,9 +48,7 @@ struct OpenSection {
 constexpr std::uint64_t kDumpWait = 16;
 
 struct State {
-    State() {
-        frames.resize(kHistory);
-    }
+    State() { frames.resize(kHistory); }
 
     std::mutex probes_mutex;  // Guards lazy probe registration across game and render threads.
     // Each consumer can stop without disabling the others' measurements.
