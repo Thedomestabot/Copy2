@@ -357,7 +357,7 @@ struct Run {
     self.message.text =
         @"OpenRAC needs your own copy of the game: a disc image (.iso) of " @OPENRAC_GAME_TITLE
         @", made from your disc. It is set up once, here on the device: that takes up to 9 GB and "
-        @"up to half an hour. Put the .iso in Files → On My iPhone → " @OPENRAC_GAME_TITLE
+        @"up to half an hour. Put the .iso in Files → On My iPhone (or On My iPad) → " @OPENRAC_GAME_TITLE
         @" (or copy it there from a computer with the Finder), or choose it from anywhere in Files.";
     self.status.text = reason;
     self.status.textColor = reason != nil ? UIColor.systemRedColor : UIColor.labelColor;
@@ -391,14 +391,26 @@ struct Run {
         [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:NO];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
+    [self note:"picker: shown"];
     [self presentViewController:picker animated:YES completion:nil];
+}
+
+// What the document picker did, in setup.log: on an iPad with iOS 16 a tap on the image has been
+// seen to do nothing, and this tells whether the picker answered at all.
+- (void)note:(const char*)line {
+    std::ofstream(data / "setup.log", std::ios::app) << line << "\n";
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController*)controller
     didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+    [self note:urls.count > 0 ? "picker: picked" : "picker: picked nothing"];
     if (urls.count > 0) {
         [self start:urls.firstObject scoped:YES];
     }
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
+    [self note:"picker: cancelled"];
 }
 
 - (void)start:(NSURL*)image scoped:(BOOL)scoped {
