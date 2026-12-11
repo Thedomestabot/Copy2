@@ -46,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "assets/disc/sector_map.h"
@@ -100,6 +101,43 @@
 #ifdef OPENRAC_FRONTEND
 #include <stb_image.h>
 #include <stb_image_write.h>
+
+#if defined(OPENRAC_IOS)
+namespace {
+
+// A start that did not last: the settings set aside, so a setting that stops the game at its start
+// (HDR on an iPad whose screen has none) cannot keep it from opening. The phone has no launcher to
+// change the file with, and the file is not in the app's Files folder. A marker beside the settings
+// is made before they are read and removed once the game has run for a while; found at a start,
+// the last one ended before that, and the settings become <id>.ini.crashed, the defaults used.
+void guard_ios_start(const std::filesystem::path& settings) {
+    if (settings.empty()) {
+        return;
+    }
+    std::filesystem::path marker = settings;
+    marker += ".starting";
+    std::error_code error;
+    if (std::filesystem::exists(marker, error) && std::filesystem::exists(settings, error)) {
+        std::filesystem::path aside = settings;
+        aside += ".crashed";
+        std::filesystem::rename(settings, aside, error);
+        openrac::log::warn(
+            "the last start ended before the game ran: its settings set aside as {}, the defaults "
+            "used",
+            aside.string()
+        );
+    }
+    std::filesystem::create_directories(settings.parent_path(), error);
+    std::ofstream(marker) << "the game is starting\n";
+    std::thread([marker] {
+        std::this_thread::sleep_for(std::chrono::seconds(20));
+        std::error_code ignored;
+        std::filesystem::remove(marker, ignored);
+    }).detach();
+}
+
+}  // namespace
+#endif
 
 namespace {
 // A texture pack's PNGs (renderer/textures/texture_pack.h), read and written with stb.
@@ -859,6 +897,9 @@ int main(int argc, char** argv) {
     scene::set_port_memory(GUEST_PORT, runtime::Memory::get().bytes(GUEST_PORT, GUEST_PORT_SIZE));
     if (g_options.window) {
         std::string why;
+#if defined(OPENRAC_IOS)
+        guard_ios_start(g_options.settings);
+#endif
         settings::load(g_options.settings);
         // The launcher's HDR (Settings > HDR) for this run, over the file's.
         if (const std::string_view hdr = env::value(env::Var::Hdr).value_or(""); !hdr.empty()) {
