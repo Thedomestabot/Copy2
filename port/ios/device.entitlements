@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The ad hoc signature of a device build to share (the .ipa of tools/build_ios.py), which TrollStore
+     keeps as it is and AltStore and SideStore read: the game's memory is one 4 GB reservation,
+     more address space than iOS gives an app on a device with 3 GB or 4 GB of memory unless it
+     has extended-virtual-addressing; increased-memory-limit raises what it may use of that memory. -->
+<plist version="1.0"><dict>
+  <key>com.apple.developer.kernel.extended-virtual-addressing</key><true/>
+  <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+</dict></plist>

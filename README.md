@@ -37,7 +37,7 @@ It's not on the App Store. There are two ways to get it on your iPhone or iPad:
 - **Sideload the IPA.** Every build produces `OpenRAC_rac2-ntsc2_<version>_ios.ipa` in [GitHub Actions](https://github.com/Thedomestabot/OpenRAC-iOS/actions/workflows/ios-release.yml) (and on tagged [releases](https://github.com/Thedomestabot/OpenRAC-iOS/releases)). Install it with [AltStore](https://altstore.io), [SideStore](https://sidestore.io) or [Sideloadly](https://sideloadly.io), which sign it with your Apple ID.
 - **Build it yourself.** Build it on a Mac and install it signed with your own Apple ID. [port/ios/README.md](port/ios/README.md) walks you through it.
 
-Either way you need iOS 17 or newer. On a free Apple ID the app stops opening after 7 days. Re-sign or rebuild it with the same tool/bundle ID, and your saves and game data stay.
+Either way you need iOS 16.6 or newer. On a free Apple ID the app stops opening after 7 days. Re-sign or rebuild it with the same tool/bundle ID, and your saves and game data stay.
 
 ## Add your game
 

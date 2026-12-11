@@ -447,8 +447,10 @@ void step_value(int row, int by) {
             s.vsync = stepped_enum(s.vsync, by);
             break;
         case kHdr:
+#if !defined(OPENRAC_IOS)  // no HDR on iOS (settings.cpp, load)
             // From Off, it counts from the next start (frontend/window.cpp, apply_hdr).
             s.hdr = stepped_enum(s.hdr, by);
+#endif
             break;
         case kFrameRate: {
             // Original, Display, the caps, Unlimited: one list, the cap's number its place in it.

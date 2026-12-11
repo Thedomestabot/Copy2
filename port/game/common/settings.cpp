@@ -645,6 +645,10 @@ void load(const std::filesystem::path& file) {
             }
         } else if (key == "hdr") {
             known = parse(value, hdr::kModeKeys, s.hdr);
+#if defined(OPENRAC_IOS)
+            // No HDR on iOS: turned on, it stopped the game at every start (an iPad with iOS 16).
+            s.hdr = hdr::Mode::Off;
+#endif
         } else if (key == "hdr_paper_white") {
             known = parse_int(value, 0, hdr::kPaperWhiteMax, s.hdr_paper_white);
         } else if (key == "hdr_peak") {
@@ -1018,7 +1022,11 @@ bool reread_keyboard_mouse() {
 bool set_hdr_mode(std::string_view name) {
     for (std::size_t i = 0; i < std::size(hdr::kModeKeys); ++i) {
         if (name == hdr::kModeKeys[i]) {
+#if defined(OPENRAC_IOS)
+            g_settings.hdr = hdr::Mode::Off;  // no HDR on iOS (load)
+#else
             g_settings.hdr = static_cast<hdr::Mode>(i);
+#endif
             return true;
         }
     }

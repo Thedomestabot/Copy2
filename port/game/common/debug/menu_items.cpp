@@ -758,8 +758,10 @@ bool act(Id id, int by) {
         }
         case Id::Hdr: {
             // From Off, it counts from the next start (frontend's apply_hdr says so).
+#if !defined(OPENRAC_IOS)  // no HDR on iOS (settings.cpp, load)
             const int count = static_cast<int>(hdr::Mode::Count);
             set.hdr = static_cast<hdr::Mode>((static_cast<int>(set.hdr) + by + count) % count);
+#endif
             changed();
             return false;
         }
