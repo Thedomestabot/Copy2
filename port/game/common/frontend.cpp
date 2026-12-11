@@ -456,6 +456,9 @@ bool open(
                                                       : platform::SoftwareRenderer::Refuse;
     // HDR output may be turned on later only when it was not off at start (common/hdr.h).
     config.hdr = chosen.hdr != hdr::Mode::Off;
+#if defined(OPENRAC_IOS)
+    config.hdr = false;  // no HDR on iOS (settings.cpp, load)
+#endif
 #if defined(OPENRAC_VULKAN)
     if (config.hdr && config.gl_api != platform::GlApi::Vulkan) {
         log::info("HDR output is on: drawing with Vulkan, the renderer that has it");
