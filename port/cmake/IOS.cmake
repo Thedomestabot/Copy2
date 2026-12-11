@@ -242,8 +242,9 @@ function(openrac_ios_app target)
     RUNTIME_OUTPUT_DIRECTORY "${bundle_dir}")
   # The bundle's Info.plist is copied by CMake as a template; nothing in it is left for it to fill.
   set_property(TARGET ${target} APPEND PROPERTY LINK_OPTIONS
-    # SDL's and MoltenVK's Objective-C categories, which nothing names. (The game's memory, a
-    # 4 GB reservation, fits in an app's address space without extended-virtual-addressing.)
+    # SDL's and MoltenVK's Objective-C categories, which nothing names. (The game's memory is a
+    # 4 GB reservation: on a device with 3 or 4 GB of memory it needs extended-virtual-addressing,
+    # ios/device.entitlements.)
     "-ObjC")
   # AppleArchive: Documents/data.aar, unpacked at the start (ios_launch.cpp).
   target_link_libraries(${target} PRIVATE openrac_moltenvk_static AppleArchive)
@@ -304,8 +305,15 @@ function(openrac_ios_app target)
   if(OPENRAC_IOS_PROFILE AND NOT OPENRAC_IOS_SIMULATOR)
     set(profile "${OPENRAC_IOS_PROFILE}")
   endif()
+  # A device build signed ad hoc (the .ipa to share) carries the entitlements the game needs, for
+  # the sideloading tool that keeps them (TrollStore) or reads them (AltStore, SideStore).
+  set(entitlements "-")
+  if(NOT OPENRAC_IOS_SIMULATOR)
+    set(entitlements "${PROJECT_SOURCE_DIR}/ios/device.entitlements")
+  endif()
   add_custom_command(TARGET ${target} POST_BUILD
     COMMAND sh "${PROJECT_SOURCE_DIR}/ios/sign.sh" "${bundle}" "${identity}" "${profile}" "${bundle_id}"
+            "${entitlements}"
     COMMENT "Signing ${bundle}"
     VERBATIM)
 endfunction()

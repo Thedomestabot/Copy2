@@ -4,10 +4,12 @@
 #
 # Signs an iOS build's application bundle (cmake/IOS.cmake runs it after every link):
 #
-#   sign.sh <bundle.app> <identity> <profile> <bundle id>
+#   sign.sh <bundle.app> <identity> <profile> <bundle id> [<entitlements>]
 #
-# identity "-" and profile "-": ad hoc, for the simulator, with no entitlements (the Mac refuses
-# to start an ad hoc signed program that claims any, get-task-allow included).
+# profile "-": no profile. Ad hoc (identity "-") for the simulator, with no entitlements (the Mac
+# refuses to start an ad hoc signed program that claims any, get-task-allow included); for a device
+# (the .ipa to share), with ENTITLEMENTS (ios/device.entitlements), which the sideloading tool keeps
+# or reads.
 # Otherwise the provisioning profile goes into the bundle as embedded.mobileprovision and the
 # signature takes the profile's entitlements, its wildcard application identifier made the bundle's.
 # The frameworks in the bundle (Python and its modules, ios/python.sh) are signed first, with the
@@ -18,6 +20,7 @@ bundle=$1
 identity=$2
 profile=$3
 bundle_id=$4
+device_entitlements=${5:--}
 
 if [ -d "$bundle/Frameworks" ]; then
   for framework in "$bundle"/Frameworks/*.framework; do
@@ -26,6 +29,10 @@ if [ -d "$bundle/Frameworks" ]; then
 fi
 
 if [ "$profile" = "-" ]; then
+  if [ "$device_entitlements" != "-" ]; then
+    exec codesign --force --sign "$identity" --timestamp=none --generate-entitlement-der \
+      --entitlements "$device_entitlements" "$bundle"
+  fi
   exec codesign --force --sign "$identity" --timestamp=none "$bundle"
 fi
 

@@ -79,6 +79,10 @@ jobs:
           case "$GITHUB_REF" in refs/tags/v*) ;; *) version="dev-${GITHUB_SHA::8}" ;; esac
           ipa="build/ios/ipa/OpenRAC_${GAME}_${version}_ios.ipa"
           python tools/build_ios.py "$GAME" --device --ipa "$ipa"
+          # The game's 4 GB of address space needs extended-virtual-addressing in the signature.
+          signed=$(codesign -d --entitlements - "port/build/ios-device/apps/openrac-${GAME}/OpenRAC.app" 2>&1)
+          echo "$signed"
+          case "$signed" in *extended-virtual-addressing*) ;; *) echo "::error::no extended-virtual-addressing"; exit 1 ;; esac
           unzip -l "$ipa" | grep -E "OpenRAC.app/(OpenRAC|Info.plist|Frameworks/Python.framework/Python|python/openrac/tools/extractor.py)$"
           # The app to share holds nothing of a disc: no disc image and no level among its files.
           if unzip -l "$ipa" | grep -Ei "\.iso$|/port/(ntsc|ntsc2|pal)/|iso_data/"; then
