@@ -357,8 +357,9 @@ struct Run {
     self.message.text =
         @"OpenRAC needs your own copy of the game: a disc image (.iso) of " @OPENRAC_GAME_TITLE
         @", made from your disc. It is set up once, here on the device: that takes up to 9 GB and "
-        @"up to half an hour. Put the .iso in Files → On My iPhone (or On My iPad) → " @OPENRAC_GAME_TITLE
-        @" (or copy it there from a computer with the Finder), or choose it from anywhere in Files.";
+        @"up to half an hour. Put the .iso in Files → On My iPhone/iPad → " @OPENRAC_GAME_TITLE
+        @" (or copy it there from a computer with the Finder), or choose it from anywhere in "
+        @"Files.";
     self.status.text = reason;
     self.status.textColor = reason != nil ? UIColor.systemRedColor : UIColor.labelColor;
     self.status.hidden = reason == nil;
